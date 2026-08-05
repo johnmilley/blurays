@@ -63,14 +63,34 @@ pub fn publish(movies: &[db::Movie], repo_path: &str, covers_dir: &Path) -> Resu
 
     run(&["add", "-A", "--", "ui/movies.json", "ui/covers"])?;
 
-    let (committed, commit_out) = run(&[
-        "commit",
-        "-m",
-        &format!("Publish collection ({} titles)", movies.len()),
-    ])?;
-    if !committed && !commit_out.to_lowercase().contains("nothing to commit") {
-        return Err(format!("git commit failed: {}", commit_out.trim()));
-    }
+    // Whether there's anything to commit is a question git can answer
+    // directly — `diff --cached --quiet` exits non-zero when the pathspec
+    // has staged changes. Deciding it by grepping the commit output is how
+    // this used to work, and it got it wrong: git says "nothing to commit"
+    // when the tree is clean but "no changes added to commit" when other
+    // files are dirty, so publishing twice in a row with unrelated edits in
+    // the working tree reported a hard failure and skipped the push.
+    let (nothing_staged, _) =
+        run(&["diff", "--cached", "--quiet", "--", "ui/movies.json", "ui/covers"])?;
+
+    let committed = if nothing_staged {
+        false
+    } else {
+        // pathspec on the commit too, so a publish can never sweep up
+        // whatever else the user happened to have staged
+        let (ok, out) = run(&[
+            "commit",
+            "-m",
+            &format!("Publish collection ({} titles)", movies.len()),
+            "--",
+            "ui/movies.json",
+            "ui/covers",
+        ])?;
+        if !ok {
+            return Err(format!("git commit failed: {}", out.trim()));
+        }
+        true
+    };
 
     let (pushed, push_out) = run(&["push"])?;
     if !pushed {
