@@ -21,11 +21,15 @@ ui/                  vanilla HTML/CSS/JS — no build step, no framework
     main.js          controller: state, wiring, rendering pipeline.
                      Desktop-only UI (add/edit, movie night, ⋯ menu) is
                      hidden via store.isTauri; the browser gets a read-only
-                     grid/list + search and a non-editable detail popup.
+                     grid/list/csv + search and a non-editable detail popup.
     store.js         STORAGE ADAPTER — the key seam (see below)
-    views.js         pure rendering (grid cards / list rows, both with cover art)
-    lookup.js        barcode → title (upcitemdb), blu-ray.com box art search,
-                     TMDB posters/details — desktop-only, used by add/edit
+    views.js         pure rendering (grid cards, list rows, csv sheet) —
+                     every view delegates its events from one listener set
+                     on the container, keyed by data-id (see rendering cost)
+    datefield.js     the watch-history date input + calendar popover
+    lookup.js        barcode → title (upcitemdb), blu-ray.com box art search
+                     (blu-ray/4K *and* DVD sections), TMDB posters/details
+                     and full poster sets — desktop-only, used by add/edit
     theme.js         dark/light toggle, localStorage-persisted
   manifest.webmanifest, sw.js   PWA shell (app-shell cache, offline-capable;
                      movies.json itself is fetched network-first — see below)
@@ -44,18 +48,36 @@ listens on port 7788, one thread per request (a slow upcitemdb lookup must
 not block other scans, or a Shortcut run while one is in flight queues up
 and times out). An iOS Shortcut (native barcode scanner — no Safari, no
 CORS, no in-app camera decoder) GETs `/scan?token=…&code=…`. The code is
-normalized first (`normalize_barcode` in server.rs, twin of JS's
-`normalizeBarcode` — iOS reports the same physical barcode as 12-digit
-UPC-A or 13-digit EAN-13 depending on scan conditions, so this always
-resolves to the same canonical digits before it's looked up, checked, or
-stored). Rust then checks the DB, else looks the title up via upcitemdb,
-inserts, emits a `phone-scan` Tauri event (UI reloads, toasts, then chases
-down box art/details the same as "fetch missing"), and replies in plain
-text, which the Shortcut shows as a notification ("added: …" / "you already
-have: …"). The token is generated once into the settings table
-(`scan_token`); the ⋯ menu shows the full URL and Shortcut setup steps.
-Unknown barcodes are still inserted as `unknown (<code>)` so a batch session
-never drops a disc.
+kept exactly as scanned — leading zeros matter to the lookup services
+(most US disc UPCs start with 0, and iOS reports the same physical barcode
+as 12-digit UPC-A or 13-digit EAN-13 depending on scan conditions, one
+leading zero apart). Ownership checks instead compare zero-insensitively
+on both sides (SQL `ltrim(barcode,'0')` in server.rs, `normalizeBarcode`
+in JS), so either form of a barcode matches either stored form. Rust
+checks the DB, else looks the title up (see the lookup chain under
+external services), inserts, emits a `phone-scan` Tauri event (UI reloads,
+toasts, then chases down box art/details the same as "fetch missing"), and
+replies in plain text, which the Shortcut shows as a notification
+("added: …" / "you already have: …"). The token is generated once into the
+settings table (`scan_token`); the ⋯ menu shows the full URL and Shortcut
+setup steps.
+
+The URL address is picked with a preference order (`scan_server_info` in
+lib.rs / `tailscale_addr`, `mdns_host`, `lan_ip` in server.rs): a Tailscale
+MagicDNS name (`<hostname>.<tailnet>.ts.net`, via shelling out to
+`tailscale status --json` — present only if the CLI is installed and
+logged in) beats the mDNS name (`<hostname>.local`, via avahi) beats the
+raw LAN IP. Tailscale is preferred because it resolves and routes over the
+tailnet regardless of which wifi network either device is on (or cell
+data), so it survives both DHCP address changes on the desktop and the
+phone roaming off the home network — the other two require phone and
+desktop on the same local segment, which was the actual cause of
+unreliable scans on this network. Using it means the iPhone needs the
+Tailscale app installed, on the same tailnet, and connected when
+scanning. Unknown barcodes are still inserted as `unknown (<code>)` so
+a batch session never drops a disc — and rescanning one of those retries
+the lookup and fixes the entry in place ("identified: …") instead of
+answering "you already have".
 
 **Desktop → phone publishing**: since the phone is read-only, "do I already
 have this" while out and about comes from `ui/movies.json`, a snapshot the
@@ -76,36 +98,148 @@ every mutating call (`addMovie`, `updateMovie`, …) is simply unreachable —
 gated out at the UI layer since there's no add/edit/scan affordance to
 trigger them.
 
-**Movie shape** (both runtimes): `{ id, title, year, format ("4K" | "Blu-ray"
-| "DVD"), barcode, poster, director, runtime, notes, watched, added_at }`.
-IDs are SQLite rowids; movies.json carries them through as opaque numbers.
+**Movie shape** (both runtimes): `{ id, title, year, format ("4K" |
+"Blu-ray" | "DVD"), barcode, poster, director, runtime, genres, overview,
+notes, last_watched, watches, rounded, added_at }`. IDs are SQLite
+rowids; movies.json carries them through as opaque numbers. The three
+formats are a closed set (`FORMATS` in main.js — filter chips, edit
+dialog, and both format guessers agree on them); anything else on an old
+row still renders but edits back to Blu-ray. Format guessing always goes
+most-specific first (4K → Blu-ray → DVD), because combo packs read "4K
+Ultra HD + Blu-ray + DVD + Digital" and the best disc in the box is the
+one worth cataloging; text that says nothing about format defaults to
+Blu-ray at the call sites.
+
+**Watching is the watch history and nothing else.** There is no `watched`
+boolean anywhere: a movie is watched iff `watches` is non-empty. `watches`
+is an array of `{ date: "YYYY-MM-DD" | null, note: string | null }`, stored
+in SQLite as a JSON TEXT column, sorted newest-first, and `last_watched` is
+recomputed from it on every write (in `db::add`/`db::update`, not by the
+frontend) so the column can't drift. A `null` date means "seen it, don't
+know when" — that's what the retired `watched` flag migrates into
+(`retire_watched_flag` in db.rs; it clears the flag afterwards, which is
+what makes it idempotent), because a flag flipped while cataloging a shelf
+never meant "watched today" and back-dating it would invent history. Old
+bare-string histories still deserialize on both sides (`WatchRepr` in
+db.rs, `normalizeWatches` in store.js) — snapshots and backup files carry
+them. Watches are logged from the context menu ("log a watch today"), from
+movie night, or in the edit dialog's watch section, which lists every
+viewing with an editable note and a ✕. `rounded` clips the art to the blu-ray-case
+silhouette — rounded top corners, much slighter at the bottom (kills the
+stray white corners baked into some scanned box art) — toggled per movie
+from the context menu, applied in every view including movie night.
+`cover` is the filename of a locally cached copy of `poster` (see cover
+caching below); `poster` stays the remote source-of-truth URL.
+
+**The add/edit dialog is two activities, and looks like it.** A `look it
+up` section (collapsible; open when adding, collapsed when editing) holds
+one search box that takes *either* a barcode or a title — `looksLikeBarcode`
+routes 8–14 bare digits to the barcode lookup and everything else to the
+title search, which is one control instead of the two adjacent fields
+nobody could choose between. Under it the results are two numbered steps,
+because picking a TMDB title and picking box art fill different fields:
+**① pick the title** (TMDB matches → title, year, director, runtime,
+genres, overview) and **② pick the cover** (box art + poster sets → cover
+art only, plus format for box art). Below that, `the entry` section is
+everything that gets saved, and `watch history` is its own section. The
+barcode lives in the entry section — it's data — and the search box just
+writes into it.
+
+**Finding the right cover**: the exact edition you're holding is often not
+among the first few obvious hits, so every candidate strip can be dug
+through rather than just glanced at. `runArtSearch` fires blu-ray.com and
+TMDB in parallel and fills three strips: **box art** (both blu-ray.com
+sections merged, hits matching the format currently in the form floated to
+the front, "show all N" opens the strip into a wrapped scrollable block);
+**TMDB title matches** ("more results" pulls the next page and appends —
+appending, not re-rendering, so the pick you already made stays
+highlighted; the first page stays a single sideways strip so step ② is
+still on screen under it); and **every poster**, which fills when a TMDB
+title is picked and pages through all of that title's art 24 at a time.
+Picking box art also sets the format — the section it came from is what
+disc that art is for. `art` (in main.js) holds the whole strip state and is
+reset by `clearLookupUi`. The last resort is the **search google images ↗**
+link: it opens a real image search in the browser (`open_url`) prefilled
+with title/year/format, and pasting an image address into the cover url
+field is a normal, supported way to finish the job — the preview and the
+cover cache take it from there.
 
 **Backup** (⋯ menu, desktop-only): plain JSON export/import, separate from
 publishing — import merges (existing entries, matched by barcode else
 title+year, are skipped, never overwritten). This is a safety net, not how
-the phone gets fed; that's `movies.json`, above.
+the phone gets fed; that's `movies.json`, above. Import drops any `cover`
+filename (the file isn't in this machine's cache); "fetch missing"
+re-downloads it from the poster URL.
+
+**Cover caching**: art is no longer hotlink-only. The desktop downloads
+each movie's `poster` into `~/.local/share/com.johnathan.shelf/covers/`
+(`cache_cover` command; filename = FNV-1a hash of the URL + extension, so
+caching is idempotent and a changed URL gets a fresh file) and records the
+filename in the `cover` column. It happens automatically on add/edit save
+and after phone-scan enrichment, and "fetch missing covers & details"
+backfills the whole collection — that same pass also upgrades any poster
+still pointing at a blu-ray.com `_medium`/`_large` thumbnail to the
+full-size `_front` scan (`upgradePoster`; the cache keys on the URL, so
+the bigger art lands in a fresh file on its own). The desktop webview loads cached files
+from the scan server (`http://127.0.0.1:7788/covers/<file>` — filename
+sanitized, no token needed, immutable cache headers); publish mirrors
+referenced files into `ui/covers/` (pruning unreferenced ones) and
+commits them with movies.json, so the phone loads them same-origin — and
+its service worker caches them for offline. Rendering always falls back:
+local file → remote `poster` URL → text tile (`coverSources` in store.js,
+walked by `posterEl`'s error handler), so a missing/corrupt cache entry
+never blanks a cover that the network could still serve.
 
 ## External services (all optional, degrade gracefully)
 
 - **upcitemdb trial API** — keyless barcode → product title, ~100 req/day.
   Called from Rust (`server.rs` for phone scans, `lookup.rs` for manual
-  desktop entry) so it never hits the webview's CORS wall.
+  desktop entry) so it never hits the webview's CORS wall. `lookup.rs`
+  chains fallbacks when it misses: blu-ray.com quicksearch with the
+  barcode as the keyword (releases list their UPC/EAN in tech specs), then
+  UPCMDB (movie-media-specific, needs a free key from the ⋯ menu, 500
+  lookups/month). The text-matching fallbacks are tried with both written
+  forms of the barcode (UPC-A and its 0-prefixed EAN-13 twin).
 - **blu-ray.com quicksearch** — physical box art, desktop add/edit only.
-  POST to `search/quicksearch.php` (`section=bluraymovies|dvdmovies`),
-  response is an autocomplete `<li>` list plus a parallel
-  `var urls = new Array(…)`; covers live at
-  `images.static-bluray.com/movies/covers/{id}_{medium,large,front}.jpg`.
-  CORS-open (`ACAO: *`) but only reachable from the frontend that has the
-  add/edit UI to use it (desktop). Unofficial — if it breaks, check the
-  response shape first.
+  POST to `search/quicksearch.php`, response is an autocomplete `<li>` list
+  plus a parallel `var urls = new Array(…)`. Each disc type is a separate
+  section, searched in parallel and merged (`BLURAY_SECTIONS`, mirrored in
+  ui/js/lookup.js and src-tauri/src/lookup.rs) — and the section is what
+  tells you the format, since quicksearch titles read "The Matrix (1999)"
+  with no format in sight:
+
+  | section | release urls | covers | format |
+  | --- | --- | --- | --- |
+  | `bluraymovies` | `/movies/…` | `images.static-bluray.com/movies/covers/{id}_…` | Blu-ray (4K when the title says so) |
+  | `dvdmovies` | `/dvd/…` | `images.static-bluray.com/movies/dvdcovers/{id}_…` | DVD |
+
+  Ids are **not** shared between sections — `covers/1667` and
+  `dvdcovers/1667` are different films — so anything keyed by id (dedupe,
+  cache) has to qualify it with its directory. Sizes are
+  `_medium` (156px) / `_large` (195px) / `_front` (500px+): thumbnails for
+  the candidate strip, `_front` for what gets stored, since the small ones
+  look mushy on a grid card. CORS-open (`ACAO: *`) but only reachable from
+  the frontend that has the add/edit UI to use it (desktop). Unofficial —
+  if it breaks, check the response shape first. (Their full release pages
+  are not fetchable without browser-ish headers; quicksearch is the only
+  reliable endpoint.)
 - **TMDB** — posters + details (year, director, runtime, genres, overview),
   desktop-only. Needs an API key (⋯ menu, stored in settings, never
   committed). Key is validated against `/configuration` on save.
+  `/search/multi` is paged (20 per page, "more results" pulls the next);
+  `/{movie,tv}/{id}/images` is the deep well — every poster on file for one
+  title, often 100+ across languages and editions, which is what "every
+  poster" digs through. English first, then textless, then the rest.
 
-**Movie shape** gained `genres` and `overview`; `db::migrate()` ALTERs older
-SQLite databases. Barcodes are compared via `normalizeBarcode()` (JS) /
-`normalize_barcode()` (Rust) — leading zeros stripped, so a scanned EAN-13
-matches a typed or previously-stored UPC-A.
+**Movie shape** gained `genres`, `overview`, `last_watched`, then
+`watches` and `rounded`, then lost `watched` again (see the watch history
+above); `db::migrate()` ALTERs older SQLite databases, seeds `watches`
+from a pre-existing `last_watched` when it adds that column, and finishes
+with `retire_watched_flag`. Barcodes are stored as
+entered/scanned and compared with leading zeros stripped (`normalizeBarcode()`
+in JS, `ltrim(barcode,'0')` in SQL), so a scanned EAN-13 matches a typed or
+previously-stored UPC-A. Never strip zeros before a lookup or a store —
+that mangles real UPCs (this was a shipped bug).
 
 ## Running
 
@@ -131,19 +265,77 @@ desktop app, not just a page reload.
 ## Conventions
 
 - Design tokens only — never hard-code colors; add to both themes in
-  `styles.css`. Accent is used sparingly: unwatched dots, 4K badges,
-  primary buttons, focus.
-- Cover art uses `object-fit: contain` (not `cover`) in both grid and list —
-  box art/posters aren't all exactly 2:3, and cropping loses spine/edge
-  detail. List view shows a small cover thumbnail per row, same as grid.
+  `styles.css`. Accent is used sparingly: 4K badges, primary buttons,
+  step numbers, focus.
+- Grid view is about the art: no box/border behind the covers, art is
+  bottom-aligned in a 2:3 cell (`.card-art` shrink-wraps the image so the
+  format badge anchors to the art, not the empty cell above it), and a
+  toolbar slider scales the whole thing via the `--card-min` token — card
+  title/year/badge font sizes derive from it with `clamp(calc(...))`.
+  Cover art uses `object-fit: contain` (not `cover`) everywhere — box
+  art/posters aren't all exactly 2:3, and cropping loses spine/edge
+  detail. List view is tight rows with a small thumbnail, plus a sticky
+  right pane showing the hovered row's cover (hidden under 900px). Csv
+  view is the data instead: no art, a sticky header, and rows that keep
+  a fixed grid template so the columns line up without a `<table>` (which
+  is also what lets each row carry its own `content-visibility`).
+- Every view has a context menu — right-click on desktop, long-press on
+  touch (views.js `delegate` translates both into the same `onContext`
+  callback and swallows the click that ends a long press). Desktop items:
+  log a watch today, watch history…, round/square the art's corners,
+  edit; both runtimes get "open imdb" (title+year search URL — we don't
+  store IMDb IDs), via `xdg-open` on desktop (`open_url` command) and
+  `window.open` in the PWA.
+- **Rendering cost is the thing to watch.** At ~400 titles every filter
+  keystroke used to rebuild the whole view, so: views delegate events from
+  one listener set per container instead of 3+ per card (`delegate` in
+  views.js, nodes carry `data-id`), rows/cards/csv-rows get
+  `content-visibility: auto` with an `auto` intrinsic size, appends go
+  through a DocumentFragment, and search input is debounced 120ms.
+  Measured at 380 titles, render + forced layout: grid 41→20ms, list
+  44→34ms, csv 112→35ms. The csv view also skips re-rendering after a cell
+  edit on purpose — the cell already shows the new value, and a rebuild
+  would throw away your place in the sheet.
+- The csv view is the whole record as a spreadsheet: click a cell to edit
+  it in place (one live editor at a time — 400 rows of form controls is
+  not a thing to build), Enter commits and steps down the column, Tab
+  steps across, Escape backs out. `CSV_COLUMNS` in views.js is the single
+  definition of the columns, shared by the view and by `toCsv` (⋯ →
+  export as csv), so the file matches what's on screen. The PWA gets the
+  same sheet without `onEdit`.
 - All asset/URL paths relative (`./…`) so GitHub Pages hosting of `ui/`
   works from a subpath.
 - Bump the `CACHE` name in `sw.js` when shipping frontend changes, or the
   installed PWA keeps serving the old shell. `movies.json` itself bypasses
   this (network-first, see above) so publishing doesn't need a cache bump.
-- Lowercase UI text; terse labels; no watch stats or loans — watched/
-  unwatched exists only to power the movie night picker (desktop-only) and
-  is shown read-only on the phone.
+- Lowercase UI text; terse labels; no loans. The watch history powers the
+  movie night picker (desktop-only, with an "include films you've already
+  seen" toggle) and the seen/unseen filter chips, and is shown read-only
+  on the phone. No watched dot, checkbox, or one-click toggle anywhere —
+  logging a watch is a deliberate act with a date attached to it.
+- The ⋯ menu names actions by what they do ("publish collection now",
+  "save a backup…", "fill in missing covers & details"), keeps its
+  instructions generic enough for someone else to follow, and hides every
+  multi-step setup guide behind a `<details>` (`.menu-help`) so the menu
+  is short until you need it.
+- A modal `<dialog>` renders in the top layer, so anything positioned
+  over it (the calendar popover) has to be moved *inside* the dialog or it
+  opens invisibly behind the backdrop — see `attachCalendar`. Native
+  `<input type="date">` is deliberately not used: its webview picker is
+  cramped, and it can't hold the blank value an undated watch needs.
+- Sorting: title / year / recently added, plus a ↓/↑ toolbar button that
+  reverses whichever is active (each sort's "normal" direction is what it
+  was before the button existed: title A→Z, year and added newest-first).
+  "genres" in that same dropdown isn't a sort — it's a grouping
+  (`buildGroups` in main.js): movies bucket under their first listed genre
+  ("Action, Sci-Fi" groups under "Action" only — first genre wins, no
+  duplicate entries), buckets sort A→Z (reversed by the same toolbar
+  button), title-sorted within each bucket, and a "(no genre)" catch-all
+  always sits last regardless of direction. Every view (grid/list/csv)
+  renders a `.group-header` between buckets — `renderGrid`/`renderList`/
+  `renderCsv` in views.js all take `groups: [{ label, movies }]`
+  instead of a flat array; pass a single `{ label: null, movies }` for the
+  ungrouped case (every non-genres sort) and no header renders.
 - No in-app camera barcode scanning (removed — iOS Safari never had a
   reliable path here). All barcode input goes through the phone-scan
   Shortcut → LAN server flow described above.

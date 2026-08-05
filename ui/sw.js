@@ -4,7 +4,7 @@
 // point is showing what's actually on the shelf right now — the cached
 // copy is only a fallback for when you're offline.
 
-const CACHE = "shelf-v9";
+const CACHE = "shelf-v13";
 const SHELL = [
   "./",
   "./index.html",
@@ -15,6 +15,7 @@ const SHELL = [
   "./js/store.js",
   "./js/lookup.js",
   "./js/views.js",
+  "./js/datefield.js",
   "./icons/icon.svg",
   "./icons/icon-192.png",
   "./icons/icon-512.png",

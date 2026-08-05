@@ -2,30 +2,45 @@
 //   upcitemdb  — barcode → product title. Keyless trial (~100/day). CORS-
 //                locked, so it goes through Rust on desktop; in the PWA the
 //                fetch fails and we degrade to typing a title.
-//   blu-ray.com — physical box art (Blu-ray / 4K / DVD covers). Their
-//                quicksearch endpoint and cover images are both CORS-open,
-//                so this works identically on desktop and phone.
+//   UPCMDB     — barcode → title/year/format, built for physical movie
+//                media. Fallback when upcitemdb fails (rate limit or no
+//                match) — needs the user's API key (500 lookups/month
+//                free). Desktop-only, same CORS story as upcitemdb.
+//   blu-ray.com — physical box art, searched across both the blu-ray/4K
+//                and the DVD catalog. Their quicksearch endpoint and cover
+//                images are both CORS-open, so this works identically on
+//                desktop and phone.
 //   TMDB       — theatrical posters + movie details (year, director,
 //                runtime, genres, overview). Needs the user's API key.
+//                /search gives one poster per title; /images gives *every*
+//                poster on file for one title (often 100+, all languages
+//                and editions) — that's the deep well when the handful of
+//                obvious covers aren't the one you're holding.
 
 import { isTauri, getSetting } from "./store.js";
 
 const UPC_URL = "https://api.upcitemdb.com/prod/trial/lookup?upc=";
 const TMDB_URL = "https://api.themoviedb.org/3";
 const BLURAY_SEARCH = "https://www.blu-ray.com/search/quicksearch.php";
-const BLURAY_COVERS = "https://images.static-bluray.com/movies/covers/";
-export const TMDB_IMG = "https://image.tmdb.org/t/p/w342";
+const BLURAY_COVERS = "https://images.static-bluray.com/movies/";
+const TMDB_IMG_BASE = "https://image.tmdb.org/t/p/";
+/** Thumbnail size for candidate strips; full size is what gets stored. */
+export const TMDB_THUMB = `${TMDB_IMG_BASE}w185`;
+export const TMDB_IMG = `${TMDB_IMG_BASE}w500`;
 
 /** Barcodes compare equal across UPC-A (12) and EAN-13 (13, leading 0). */
 export function normalizeBarcode(code) {
   return String(code ?? "").trim().replace(/^0+/, "");
 }
 
-/** Guess disc format from a product / edition title. */
+/** Guess disc format from a product / edition title. Checked most-specific
+ * first: combo packs read "4K Ultra HD + Blu-ray + DVD + Digital", and the
+ * best disc in the box is the one worth cataloging. Returns null when the
+ * text says nothing about format. */
 export function guessFormat(text) {
   if (/4k|uhd|ultra\s*hd/i.test(text)) return "4K";
   if (/blu-?ray|\bbd\b/i.test(text)) return "Blu-ray";
-  if (/dvd/i.test(text)) return "DVD";
+  if (/\bdvd\b/i.test(text)) return "DVD";
   return null;
 }
 
@@ -108,29 +123,43 @@ export function cleanTitle(text) {
     .trim();
 }
 
-/** Look a barcode up. Returns { found, title, format, images } or throws
- * with a human-readable message. */
+export async function upcmdbKey() {
+  return (await getSetting("upcmdb_key")) || null;
+}
+
+/** Look a barcode up. Returns { found, title, year, format, images } or
+ * throws with a human-readable message. */
 export async function lookupBarcode(code) {
-  let data;
   if (isTauri) {
-    data = await window.__TAURI__.core.invoke("lookup_barcode", { code });
-  } else {
-    let res;
-    try {
-      res = await fetch(UPC_URL + encodeURIComponent(code));
-    } catch {
-      throw new Error("barcode lookup is desktop-only (CORS) — type a couple words of the title and hit search");
-    }
-    if (res.status === 429) throw new Error("barcode service rate limit hit — try again later");
-    if (!res.ok) throw new Error(`barcode lookup failed (${res.status})`);
-    data = await res.json();
+    const result = await window.__TAURI__.core.invoke("lookup_barcode", {
+      code,
+      upcmdbKey: await upcmdbKey(),
+    });
+    return {
+      found: true,
+      title: result.title,
+      year: result.year ?? null,
+      format: result.format ?? guessFormat(result.title),
+      images: result.images ?? [],
+    };
   }
+
+  let res;
+  try {
+    res = await fetch(UPC_URL + encodeURIComponent(code));
+  } catch {
+    throw new Error("barcode lookup is desktop-only (CORS) — type a couple words of the title and hit search");
+  }
+  if (res.status === 429) throw new Error("barcode service rate limit hit — try again later");
+  if (!res.ok) throw new Error(`barcode lookup failed (${res.status})`);
+  const data = await res.json();
 
   const item = data && Array.isArray(data.items) && data.items[0];
   if (!item || !item.title) return { found: false };
   return {
     found: true,
     title: item.title,
+    year: null,
     format: guessFormat(item.title),
     images: Array.isArray(item.images) ? item.images.slice(0, 4) : [],
   };
@@ -138,12 +167,50 @@ export async function lookupBarcode(code) {
 
 // ---------------------------------------------------------- blu-ray.com
 
-/** Search blu-ray.com for physical releases. `format` picks the section
- * (DVD vs Blu-ray/4K). Returns
- * [{ title, released, country, url, cover, coverFull, format }]. */
-export async function searchBluray(query, format) {
+// Their catalog is split by disc type, and each section is its own search
+// with its own release-URL shape and its own image directory (ids are NOT
+// shared between them — dvdcovers/1667 and covers/1667 are different
+// films). The section a release is filed under is also the only reliable
+// format signal: quicksearch titles read "The Matrix (1999)", format
+// nowhere in sight.
+const BLURAY_SECTIONS = [
+  { section: "bluraymovies", format: "Blu-ray", path: "/movies/", covers: "covers" },
+  { section: "dvdmovies", format: "DVD", path: "/dvd/", covers: "dvdcovers" },
+];
+
+/** Cover art for a blu-ray.com release id. `_front` is the full-size scan
+ * (500px+ wide); `_medium`/`_large` are 156px/195px thumbnails — fine for
+ * the candidate strip, far too small to live on a grid card. */
+export function blurayCover(id, size = "front", dir = "covers") {
+  return `${BLURAY_COVERS}${dir}/${id}_${size}.jpg`;
+}
+
+/** Search blu-ray.com for physical releases across every disc section.
+ * Returns [{ id, title, released, country, url, cover, coverFull, format }],
+ * deduped by release id, blu-ray/4K hits before DVD ones. Rejects only when
+ * every section fails — one dead section still yields the others. */
+export async function searchBluray(query) {
   if (!query) return [];
-  const section = format === "DVD" ? "dvdmovies" : "bluraymovies";
+  const settled = await Promise.allSettled(
+    BLURAY_SECTIONS.map((s) => blurayQuery(query, s)),
+  );
+  const failure = settled.find((r) => r.status === "rejected");
+  if (failure && settled.every((r) => r.status === "rejected")) throw failure.reason;
+
+  const seen = new Set();
+  const out = [];
+  for (const result of settled) {
+    if (result.status !== "fulfilled") continue;
+    for (const hit of result.value) {
+      if (seen.has(hit.id)) continue;
+      seen.add(hit.id);
+      out.push(hit);
+    }
+  }
+  return out;
+}
+
+async function blurayQuery(query, { section, format: sectionFormat, path, covers }) {
   const body = new URLSearchParams({
     section,
     userid: "-1",
@@ -161,7 +228,9 @@ export async function searchBluray(query, format) {
 
   // Response is an autocomplete list: <li id="matchN"> items holding
   // "<span>release date</span><img flags/XX.png>&nbsp;Title", plus a
-  // parallel `var urls = new Array('…/movies/Slug/12345/', …)`.
+  // parallel `var urls = new Array('…/movies/Slug/12345/', …)` — `/dvd/`
+  // instead of `/movies/` in the DVD section. Anything else in that array
+  // (people, studios, news) isn't a release and gets dropped.
   const urlsBlock = html.match(/var urls = new Array\(([\s\S]*?)\);/);
   const urls = urlsBlock ? [...urlsBlock[1].matchAll(/'([^']+)'/g)].map((m) => m[1]) : [];
   const items = [...html.matchAll(/<li[^>]*id="match\d+"[^>]*>([\s\S]*?)<\/li>/g)];
@@ -170,7 +239,7 @@ export async function searchBluray(query, format) {
   for (let i = 0; i < items.length && i < urls.length; i++) {
     const url = urls[i];
     const id = url.match(/\/(\d+)\/?$/)?.[1];
-    if (!id || !url.includes("/movies/")) continue;
+    if (!id || !url.includes(path)) continue;
     const li = items[i][1];
     const released = li.match(/<span[^>]*>([^<]*)<\/span>/)?.[1]?.trim() ?? "";
     const country = li.match(/flags\/([A-Z]+)\.png/)?.[1] ?? "";
@@ -183,13 +252,16 @@ export async function searchBluray(query, format) {
       .replace(/&#0?39;/g, "'")
       .trim();
     out.push({
+      id: `${covers}/${id}`, // ids repeat across sections — qualify them
       title,
       released,
       country,
       url,
-      cover: `${BLURAY_COVERS}${id}_medium.jpg`,
-      coverFull: `${BLURAY_COVERS}${id}_large.jpg`,
-      format: guessFormat(title) ?? (section === "dvdmovies" ? "DVD" : "Blu-ray"),
+      cover: blurayCover(id, "medium", covers),
+      coverFull: blurayCover(id, "front", covers),
+      // an edition title that spells out its format wins over the section
+      // it's filed under ("… (4K Ultra HD)" sits in the blu-ray catalog)
+      format: guessFormat(title) ?? sectionFormat,
     });
   }
   return out;
@@ -207,33 +279,80 @@ export async function testTmdbKey(key) {
   return res.ok;
 }
 
-/** Search TMDB. Returns [] when no API key is configured.
- * Candidates: { tmdbId, title, year, poster, overview }. */
-export async function searchTmdb(query, year) {
+/** Search TMDB across movies and TV (box sets/series are on the shelf too).
+ * Returns [] when no API key is configured or the page is past the end.
+ * Candidates: { tmdbId, mediaType, title, year, poster, overview }. */
+export async function searchTmdb(query, year, page = 1) {
   const key = await tmdbKey();
   if (!key || !query) return [];
-  const url = new URL(`${TMDB_URL}/search/movie`);
+  // /search/multi covers both movie and tv in one call (and doesn't take a
+  // year filter), so we sort year-matches first afterward instead.
+  const url = new URL(`${TMDB_URL}/search/multi`);
   url.searchParams.set("api_key", key);
   url.searchParams.set("query", query);
-  if (year) url.searchParams.set("year", year);
+  if (page > 1) url.searchParams.set("page", String(page));
   const res = await fetch(url);
   if (!res.ok) throw new Error(`tmdb search failed (${res.status}) — check your api key in the ⋯ menu`);
   const data = await res.json();
-  return (data.results || []).slice(0, 8).map((r) => ({
-    tmdbId: r.id,
-    title: r.title,
-    year: r.release_date ? Number(r.release_date.slice(0, 4)) : null,
-    poster: r.poster_path ? TMDB_IMG + r.poster_path : null,
-    overview: r.overview || null,
-  }));
+  const results = (data.results || [])
+    .filter((r) => r.media_type === "movie" || r.media_type === "tv")
+    .map((r) => {
+      const date = r.release_date || r.first_air_date;
+      return {
+        tmdbId: r.id,
+        mediaType: r.media_type,
+        title: r.title || r.name,
+        year: date ? Number(date.slice(0, 4)) : null,
+        poster: r.poster_path ? TMDB_IMG + r.poster_path : null,
+        overview: r.overview || null,
+      };
+    });
+  if (year) results.sort((a, b) => (b.year === Number(year)) - (a.year === Number(year)));
+  return results;
 }
 
-/** Full details for one TMDB movie: director, runtime, genres, overview.
- * Best effort — returns {} on any failure. */
-export async function tmdbDetails(tmdbId) {
+/** Every poster TMDB has on file for one title — all languages, all
+ * editions, often north of a hundred. English first, then textless
+ * (`iso_639_1: null` — usually the cleanest art), then everything else;
+ * best-voted first within each. This is the "keep looking" pile behind the
+ * one poster /search hands back. */
+export async function tmdbPosters(tmdbId, mediaType = "movie") {
+  const key = await tmdbKey();
+  if (!key || !tmdbId) return [];
+  const res = await fetch(`${TMDB_URL}/${mediaType}/${tmdbId}/images?api_key=${key}`);
+  if (!res.ok) throw new Error(`tmdb posters failed (${res.status})`);
+  const data = await res.json();
+  const rank = (p) => (p.iso_639_1 === "en" ? 0 : p.iso_639_1 ? 2 : 1);
+  return (data.posters || [])
+    .slice()
+    .sort((a, b) => rank(a) - rank(b) || (b.vote_average ?? 0) - (a.vote_average ?? 0))
+    .map((p) => ({
+      thumb: TMDB_THUMB + p.file_path,
+      full: TMDB_IMG + p.file_path,
+      lang: p.iso_639_1 || "no text",
+      width: p.width,
+    }));
+}
+
+/** Full details for one TMDB movie or TV show: director (or, for TV,
+ * creator), runtime, genres, overview. Best effort — returns {} on any
+ * failure. */
+export async function tmdbDetails(tmdbId, mediaType = "movie") {
   const key = await tmdbKey();
   if (!key || !tmdbId) return {};
   try {
+    if (mediaType === "tv") {
+      const res = await fetch(`${TMDB_URL}/tv/${tmdbId}?api_key=${key}`);
+      if (!res.ok) return {};
+      const d = await res.json();
+      return {
+        director: (d.created_by || []).map((c) => c.name).join(", ") || null,
+        runtime: d.episode_run_time?.[0] || null,
+        genres: (d.genres || []).map((g) => g.name).join(", ") || null,
+        overview: d.overview || null,
+        year: d.first_air_date ? Number(d.first_air_date.slice(0, 4)) : null,
+      };
+    }
     const res = await fetch(`${TMDB_URL}/movie/${tmdbId}?api_key=${key}&append_to_response=credits`);
     if (!res.ok) return {};
     const d = await res.json();

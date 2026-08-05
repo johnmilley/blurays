@@ -5,10 +5,15 @@ mod server;
 
 use std::sync::{Arc, Mutex};
 
-use rusqlite::Connection;
+use rusqlite::{params, Connection};
 use tauri::Manager;
 
 struct Db(Arc<Mutex<Connection>>);
+
+/// App-data directory holding locally cached cover images (see
+/// `cache_cover`); served to the webview by the scan server and copied
+/// into the repo's ui/covers/ on publish.
+struct Covers(std::path::PathBuf);
 
 // Every command is async + spawn_blocking: sync Tauri commands run on the
 // main thread, and the DB mutex is shared with the scan-server threads —
@@ -61,10 +66,67 @@ async fn set_setting(state: tauri::State<'_, Db>, key: String, value: String) ->
 }
 
 #[tauri::command]
-async fn lookup_barcode(code: String) -> Result<serde_json::Value, String> {
-    tauri::async_runtime::spawn_blocking(move || lookup::lookup_upc(&code))
+async fn lookup_barcode(
+    code: String,
+    upcmdb_key: Option<String>,
+) -> Result<lookup::LookupResult, String> {
+    tauri::async_runtime::spawn_blocking(move || lookup::lookup_upc(&code, upcmdb_key.as_deref()))
         .await
         .map_err(|e| e.to_string())?
+}
+
+/// Download the movie's poster into the local cover cache (idempotent —
+/// the filename is a hash of the URL, so an already-cached poster is a
+/// file-exists check). Updates the movie's `cover` column and returns the
+/// filename, or None when the movie has no poster URL.
+#[tauri::command]
+async fn cache_cover(
+    state: tauri::State<'_, Db>,
+    covers: tauri::State<'_, Covers>,
+    id: i64,
+) -> Result<Option<String>, String> {
+    let db = state.0.clone();
+    let dir = covers.0.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        // snapshot under the lock, download without it — a slow image host
+        // must not block scans or the UI
+        let (poster, old_cover): (Option<String>, Option<String>) = {
+            let conn = db.lock().unwrap();
+            conn.query_row(
+                "SELECT poster, cover FROM movies WHERE id = ?1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|e| e.to_string())?
+        };
+
+        let Some(url) = poster.filter(|u| u.starts_with("http")) else {
+            if old_cover.is_some() {
+                let conn = db.lock().unwrap();
+                conn.execute("UPDATE movies SET cover = NULL WHERE id = ?1", params![id])
+                    .map_err(|e| e.to_string())?;
+            }
+            return Ok(None);
+        };
+
+        let name = lookup::cover_filename(&url);
+        let path = dir.join(&name);
+        if !path.is_file() {
+            let bytes = lookup::download_image(&url)?;
+            std::fs::write(&path, bytes).map_err(|e| format!("couldn't write cover: {e}"))?;
+        }
+        if old_cover.as_deref() != Some(name.as_str()) {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "UPDATE movies SET cover = ?1 WHERE id = ?2",
+                params![name, id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(Some(name))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Everything the "phone scanning" setup panel needs to show the user.
@@ -72,8 +134,15 @@ async fn lookup_barcode(code: String) -> Result<serde_json::Value, String> {
 async fn scan_server_info(state: tauri::State<'_, Db>) -> Result<serde_json::Value, String> {
     with_db(state, |conn| {
         let token = server::ensure_token(conn).map_err(|e| e.to_string())?;
+        let (tailscale_host, tailscale_ip) = match server::tailscale_addr() {
+            Some((h, i)) => (Some(h), Some(i)),
+            None => (None, None),
+        };
         Ok(serde_json::json!({
             "ip": server::lan_ip(),
+            "host": server::mdns_host(),
+            "tailscaleHost": tailscale_host,
+            "tailscaleIp": tailscale_ip,
             "port": server::PORT,
             "token": token,
         }))
@@ -82,8 +151,12 @@ async fn scan_server_info(state: tauri::State<'_, Db>) -> Result<serde_json::Val
 }
 
 #[tauri::command]
-async fn publish_to_repo(state: tauri::State<'_, Db>) -> Result<String, String> {
+async fn publish_to_repo(
+    state: tauri::State<'_, Db>,
+    covers: tauri::State<'_, Covers>,
+) -> Result<String, String> {
     let db = state.0.clone();
+    let covers_dir = covers.0.clone();
     tauri::async_runtime::spawn_blocking(move || {
         // hold the lock only long enough to snapshot — the git push that
         // follows can take seconds and must not block phone scans
@@ -95,7 +168,7 @@ async fn publish_to_repo(state: tauri::State<'_, Db>) -> Result<String, String> 
             let movies = db::list(&conn).map_err(|e| e.to_string())?;
             (movies, repo_path)
         };
-        publish::publish(&movies, &repo_path)
+        publish::publish(&movies, &repo_path, &covers_dir)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -108,6 +181,20 @@ async fn write_file(path: String, contents: String) -> Result<(), String> {
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// Open a web page in the system browser (context menu → "open imdb").
+/// http(s) only — this hands the string to xdg-open.
+#[tauri::command]
+async fn open_url(url: String) -> Result<(), String> {
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return Err("only http(s) urls can be opened".into());
+    }
+    std::process::Command::new("xdg-open")
+        .arg(&url)
+        .spawn()
+        .map_err(|e| format!("couldn't open browser: {e}"))?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -128,9 +215,12 @@ pub fn run() {
             let conn = Connection::open(dir.join("shelf.db"))?;
             db::init(&conn)?;
             let token = server::ensure_token(&conn)?;
+            let covers_dir = dir.join("covers");
+            std::fs::create_dir_all(&covers_dir)?;
             let conn = Arc::new(Mutex::new(conn));
-            server::spawn(app.handle().clone(), conn.clone(), token);
+            server::spawn(app.handle().clone(), conn.clone(), token, covers_dir.clone());
             app.manage(Db(conn));
+            app.manage(Covers(covers_dir));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -141,10 +231,12 @@ pub fn run() {
             get_setting,
             set_setting,
             lookup_barcode,
+            cache_cover,
             scan_server_info,
             publish_to_repo,
             write_file,
             read_file,
+            open_url,
         ])
         .run(tauri::generate_context!())
         .expect("error while running shelf");

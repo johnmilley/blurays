@@ -9,7 +9,7 @@ use crate::db;
 
 /// Takes a snapshot of the movies rather than the connection so the DB
 /// lock never spans the (slow, networked) git operations below.
-pub fn publish(movies: &[db::Movie], repo_path: &str) -> Result<String, String> {
+pub fn publish(movies: &[db::Movie], repo_path: &str, covers_dir: &Path) -> Result<String, String> {
     let repo = Path::new(repo_path);
     if !repo.is_dir() {
         return Err(format!("'{repo_path}' isn't a folder — set it again in the menu"));
@@ -24,6 +24,27 @@ pub fn publish(movies: &[db::Movie], repo_path: &str) -> Result<String, String> 
     let json = serde_json::to_string_pretty(movies).map_err(|e| e.to_string())?;
     std::fs::write(ui_dir.join("movies.json"), json)
         .map_err(|e| format!("couldn't write movies.json: {e}"))?;
+
+    // mirror the referenced cover images into ui/covers/ so the phone gets
+    // them same-origin (and offline via the service worker); prune files no
+    // movie references anymore so the repo doesn't accrete dead art
+    let dest = ui_dir.join("covers");
+    std::fs::create_dir_all(&dest).map_err(|e| format!("couldn't create ui/covers: {e}"))?;
+    let referenced: std::collections::HashSet<&str> =
+        movies.iter().filter_map(|m| m.cover.as_deref()).collect();
+    for name in &referenced {
+        let src = covers_dir.join(name);
+        let dst = dest.join(name);
+        if src.is_file() && !dst.is_file() {
+            std::fs::copy(&src, &dst).map_err(|e| format!("couldn't copy {name}: {e}"))?;
+        }
+    }
+    for entry in std::fs::read_dir(&dest).map_err(|e| e.to_string())?.flatten() {
+        let name = entry.file_name();
+        if !referenced.contains(name.to_string_lossy().as_ref()) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 
     let run = |args: &[&str]| -> Result<(bool, String), String> {
         let out = Command::new("git")
@@ -40,7 +61,7 @@ pub fn publish(movies: &[db::Movie], repo_path: &str) -> Result<String, String> 
         Ok((out.status.success(), text))
     };
 
-    run(&["add", "ui/movies.json"])?;
+    run(&["add", "-A", "--", "ui/movies.json", "ui/covers"])?;
 
     let (committed, commit_out) = run(&[
         "commit",

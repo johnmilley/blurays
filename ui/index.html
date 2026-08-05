@@ -31,35 +31,41 @@
         <button class="chip" data-format="DVD">dvd</button>
       </div>
 
-      <div class="chips" role="group" aria-label="Watched filter">
+      <div class="chips" role="group" aria-label="Watch filter">
         <button class="chip selected" data-watched="all">all</button>
-        <button class="chip" data-watched="unwatched">unwatched</button>
-        <button class="chip" data-watched="watched">watched</button>
+        <button class="chip" data-watched="unwatched">unseen</button>
+        <button class="chip" data-watched="watched">seen</button>
       </div>
 
       <select id="sort" title="Sort order">
         <option value="title">title</option>
         <option value="year">year</option>
         <option value="added">recently added</option>
+        <option value="genres">genres</option>
       </select>
+      <button id="btn-sort-dir" class="tool" title="reverse sort order">&#x2193;</button>
 
       <span class="toolbar-spring"></span>
 
+      <input id="grid-size" type="range" min="90" max="300" step="10" title="cover size" />
       <div class="chips" role="group" aria-label="View">
         <button class="chip selected" data-view="grid">grid</button>
         <button class="chip" data-view="list">list</button>
-        <button class="chip" data-view="text">text</button>
+        <button class="chip" data-view="csv">csv</button>
       </div>
-      <button id="btn-night" class="tool" title="Pick a random unwatched movie" hidden>movie night</button>
+      <button id="btn-night" class="tool" title="Pick something to watch" hidden>movie night</button>
       <button id="btn-add" class="tool accent" title="Add a movie (n)" hidden>+ add</button>
-      <button id="btn-menu" class="tool" title="Import / export / settings" hidden>&#x22EF;</button>
+      <button id="btn-menu" class="tool" title="Settings, publishing, backup" hidden>&#x22EF;</button>
       <button id="btn-theme" class="tool" title="Toggle dark / light theme">&#x25D0;</button>
     </div>
 
     <main id="collection">
       <div id="grid" hidden></div>
-      <div id="list" hidden></div>
-      <div id="text" hidden></div>
+      <div id="list" hidden>
+        <div id="list-rows"></div>
+        <aside id="list-pane"></aside>
+      </div>
+      <div id="csv" hidden></div>
       <div id="empty" class="panel-empty" hidden>
         <p id="empty-message">Nothing here yet.</p>
         <p><button id="btn-add-empty" class="tool accent" hidden>+ add your first movie</button></p>
@@ -79,105 +85,174 @@
           <button type="button" class="dlg-close" data-close>&#x2715;</button>
         </div>
 
-        <div class="field-row">
-          <label class="field grow">
-            <span>barcode</span>
-            <span class="joined">
-              <input name="barcode" inputmode="numeric" autocomplete="off" placeholder="type UPC / EAN" />
-              <button type="button" id="btn-lookup" class="tool">lookup</button>
-            </span>
-          </label>
-        </div>
+        <!-- SEARCH. Nothing in here is part of the record — it only fills
+             the fields below when you pick a result. -->
+        <section class="dlg-section" id="find-section">
+          <button type="button" class="section-head" id="find-toggle" aria-expanded="true">
+            <span class="panel-label">look it up</span>
+            <span class="section-hint muted">searching only — picking a result fills the fields below</span>
+            <span class="section-caret" aria-hidden="true">&#x25BE;</span>
+          </button>
 
-        <div class="field-row">
-          <label class="field grow">
-            <span>find covers &amp; details</span>
-            <span class="joined">
-              <input id="art-query" autocomplete="off" placeholder="title to search for" />
-              <button type="button" id="btn-art-search" class="tool accent">search</button>
-            </span>
-          </label>
-        </div>
+          <div class="section-body" id="find-body">
+            <div class="field-row">
+              <label class="field grow">
+                <span>barcode or title</span>
+                <span class="joined">
+                  <input id="find-query" autocomplete="off" placeholder="scan or type a UPC, or type a title" />
+                  <button type="button" id="btn-find" class="tool accent">search</button>
+                </span>
+              </label>
+            </div>
 
-        <div id="lookup-status" hidden></div>
+            <div id="lookup-status" hidden></div>
 
-        <div id="art-results" hidden>
-          <div class="art-group" id="group-bluray" hidden>
-            <span class="panel-label">box art — blu-ray.com <span class="muted">(sets the cover)</span></span>
-            <div class="candidates" id="cands-bluray"></div>
+            <div id="art-results" hidden>
+              <div class="art-step" id="step-title">
+                <span class="step-label">
+                  <span class="step-num">1</span> pick the title
+                  <span class="muted">— sets title, year, director, runtime, genres, overview</span>
+                </span>
+                <div class="art-group" id="group-tmdb" hidden>
+                  <span class="sub-label">
+                    matches on tmdb
+                    <button type="button" class="link-btn" id="more-tmdb" hidden></button>
+                  </span>
+                  <div class="candidates" id="cands-tmdb"></div>
+                </div>
+                <p class="muted step-empty" id="tmdb-empty" hidden></p>
+              </div>
+
+              <div class="art-step" id="step-cover">
+                <span class="step-label">
+                  <span class="step-num">2</span> pick the cover
+                  <span class="muted">— sets the cover art only</span>
+                </span>
+                <div class="art-group" id="group-bluray" hidden>
+                  <span class="sub-label">
+                    box art on blu-ray.com <span class="muted">(also sets the disc format)</span>
+                    <button type="button" class="link-btn" id="more-bluray" hidden></button>
+                  </span>
+                  <div class="candidates" id="cands-bluray"></div>
+                </div>
+                <div class="art-group" id="group-posters" hidden>
+                  <span class="sub-label">
+                    every poster for <span id="posters-for"></span>
+                    <button type="button" class="link-btn" id="more-posters" hidden></button>
+                  </span>
+                  <div class="candidates wrapped" id="cands-posters"></div>
+                </div>
+                <p class="muted step-empty">
+                  nothing good?
+                  <button type="button" class="link-btn" id="btn-art-google">search google images ↗</button>
+                  — then paste the image address into “cover url” below.
+                </p>
+              </div>
+            </div>
           </div>
-          <div class="art-group" id="group-tmdb" hidden>
-            <span class="panel-label">posters &amp; details — tmdb <span class="muted">(fills everything)</span></span>
-            <div class="candidates" id="cands-tmdb"></div>
+        </section>
+
+        <!-- THE RECORD. Everything below this line is what gets saved. -->
+        <section class="dlg-section">
+          <div class="section-head static">
+            <span class="panel-label">the entry</span>
+            <span class="section-hint muted">what gets saved</span>
           </div>
-        </div>
 
-        <div class="field-row">
-          <label class="field grow">
-            <span>title</span>
-            <input name="title" required autocomplete="off" />
-          </label>
-          <label class="field w-year">
-            <span>year</span>
-            <input name="year" inputmode="numeric" pattern="\d{4}" autocomplete="off" />
-          </label>
-          <label class="field">
-            <span>format</span>
-            <select name="format">
-              <option value="Blu-ray">blu-ray</option>
-              <option value="4K">4k</option>
-              <option value="DVD">dvd</option>
-            </select>
-          </label>
-        </div>
+          <div class="section-body">
+            <div class="field-row">
+              <label class="field grow">
+                <span>title</span>
+                <input name="title" required autocomplete="off" />
+              </label>
+              <label class="field w-year">
+                <span>year</span>
+                <input name="year" inputmode="numeric" pattern="\d{4}" autocomplete="off" />
+              </label>
+              <label class="field">
+                <span>format</span>
+                <select name="format">
+                  <option value="Blu-ray">blu-ray</option>
+                  <option value="4K">4k</option>
+                  <option value="DVD">dvd</option>
+                </select>
+              </label>
+            </div>
 
-        <div class="field-row">
-          <label class="field grow">
-            <span>director</span>
-            <input name="director" autocomplete="off" />
-          </label>
-          <label class="field w-year">
-            <span>runtime (min)</span>
-            <input name="runtime" inputmode="numeric" autocomplete="off" />
-          </label>
-        </div>
+            <div class="field-row">
+              <label class="field grow">
+                <span>director</span>
+                <input name="director" autocomplete="off" />
+              </label>
+              <label class="field w-year">
+                <span>runtime (min)</span>
+                <input name="runtime" inputmode="numeric" autocomplete="off" />
+              </label>
+            </div>
 
-        <div class="field-row">
-          <label class="field grow">
-            <span>genres</span>
-            <input name="genres" autocomplete="off" placeholder="action, sci-fi" />
-          </label>
-        </div>
+            <div class="field-row">
+              <label class="field grow">
+                <span>genres</span>
+                <input name="genres" autocomplete="off" />
+              </label>
+              <label class="field w-barcode">
+                <span>barcode</span>
+                <input name="barcode" inputmode="numeric" autocomplete="off" />
+              </label>
+            </div>
 
-        <div class="field-row">
-          <label class="field grow">
-            <span>cover / poster url</span>
-            <span class="joined">
-              <img id="poster-preview" alt="" hidden />
-              <input name="poster" autocomplete="off" placeholder="https://…" />
-            </span>
-          </label>
-        </div>
+            <div class="field-row">
+              <label class="field grow">
+                <span>cover url</span>
+                <span class="joined">
+                  <img id="poster-preview" alt="" hidden />
+                  <input name="poster" autocomplete="off" />
+                </span>
+              </label>
+            </div>
 
-        <div class="field-row">
-          <label class="field grow">
-            <span>overview</span>
-            <textarea name="overview" rows="2"></textarea>
-          </label>
-        </div>
+            <div class="field-row">
+              <label class="field grow">
+                <span>overview</span>
+                <textarea name="overview" rows="2"></textarea>
+              </label>
+            </div>
 
-        <div class="field-row">
-          <label class="field grow">
-            <span>notes</span>
-            <textarea name="notes" rows="3" placeholder="steelbook, disc 2 missing, lent to…"></textarea>
-          </label>
-        </div>
+            <div class="field-row">
+              <label class="field grow">
+                <span>notes</span>
+                <textarea name="notes" rows="2"></textarea>
+              </label>
+            </div>
+          </div>
+        </section>
 
-        <div class="field-row">
-          <label class="check">
-            <input type="checkbox" name="watched" /> <span>watched</span>
-          </label>
-        </div>
+        <!-- WATCH HISTORY. A movie counts as watched once there's an entry
+             here — there is no separate flag. -->
+        <section class="dlg-section" id="watch-section">
+          <div class="section-head static">
+            <span class="panel-label">watch history</span>
+            <span class="section-hint muted" id="watch-summary"></span>
+          </div>
+          <div class="section-body">
+            <div id="watch-list" class="watch-list"></div>
+            <div class="watch-add">
+              <label class="field w-date">
+                <span>date</span>
+                <span class="joined">
+                  <input id="watch-date" class="date-input" autocomplete="off" placeholder="yyyy-mm-dd" />
+                  <button type="button" id="btn-watch-cal" class="tool" title="pick from a calendar">&#x1F4C5;</button>
+                </span>
+              </label>
+              <label class="field grow">
+                <span>note <span class="muted">(optional)</span></span>
+                <input id="watch-note" autocomplete="off" />
+              </label>
+              <button type="button" id="btn-add-watch" class="tool accent">log it</button>
+            </div>
+            <p class="muted">leave the date blank if you know you've seen it but not when.</p>
+          </div>
+        </section>
 
         <div class="dlg-actions">
           <button type="button" id="btn-delete" class="tool danger" hidden>delete</button>
@@ -208,10 +283,14 @@
         <div id="night-title"></div>
         <div id="night-meta" class="muted"></div>
       </div>
+      <label class="check night-rewatch">
+        <input type="checkbox" id="night-rewatch" />
+        <span>include films you've already seen</span>
+      </label>
       <div class="dlg-actions">
         <button type="button" id="btn-night-again" class="tool">pick again</button>
         <span class="toolbar-spring"></span>
-        <button type="button" id="btn-night-watched" class="tool" hidden>mark watched</button>
+        <button type="button" id="btn-night-watched" class="tool" hidden>log a watch</button>
         <button type="button" class="tool accent" data-close>that's the one</button>
       </div>
     </dialog>
@@ -223,61 +302,139 @@
         <button type="button" class="dlg-close" data-close>&#x2715;</button>
       </div>
 
-      <div class="menu-section">
-        <span class="panel-label">backup</span>
+      <div class="menu-section" id="section-publish" hidden>
+        <span class="panel-label">publish to your phone</span>
         <div class="dlg-actions">
-          <button type="button" id="btn-export" class="tool">export json</button>
-          <button type="button" id="btn-import" class="tool">import json</button>
-          <input type="file" id="import-file" accept=".json,application/json" hidden />
-        </div>
-        <p class="muted">a plain backup file — import merges, never overwrites.</p>
-      </div>
-
-      <div class="menu-section">
-        <span class="panel-label">mobile web view</span>
-        <div class="dlg-actions">
-          <button type="button" id="btn-set-repo" class="tool">set repo folder</button>
-          <button type="button" id="btn-publish" class="tool accent">publish</button>
+          <button type="button" id="btn-publish" class="tool accent">publish collection now</button>
+          <button type="button" id="btn-set-repo" class="tool">choose repo folder…</button>
         </div>
         <p class="muted" id="repo-path-status"></p>
-        <p class="muted">writes the collection to <code>ui/movies.json</code> in your shelf git repo and pushes it — that's what your phone's read-only browse page shows.</p>
         <p class="muted" id="publish-status"></p>
+        <details class="menu-help">
+          <summary>what publishing does</summary>
+          <p class="muted">
+            writes the whole collection to <code>ui/movies.json</code> (plus the cached cover
+            images) inside a checkout of this project, then commits and pushes it. if that
+            repo publishes <code>ui/</code> to GitHub Pages, the read-only browse page on your
+            phone updates a minute or so later.
+          </p>
+          <p class="muted">
+            pick the folder once with <em>choose repo folder…</em> — the top level of the
+            checkout, not the <code>ui</code> subfolder. pushing uses the <code>git</code> on
+            your PATH and whatever credentials it already has.
+          </p>
+        </details>
       </div>
 
-      <div class="menu-section">
-        <span class="panel-label">tmdb api key <span class="muted">(optional — enables posters &amp; details)</span></span>
-        <span class="joined">
-          <input id="tmdb-key" autocomplete="off" placeholder="paste your themoviedb.org api key" />
-          <button type="button" id="btn-save-key" class="tool">save</button>
-        </span>
-        <p class="muted" id="tmdb-key-status"></p>
+      <div class="menu-section" id="section-scan" hidden>
+        <span class="panel-label">add discs by scanning with a phone</span>
+        <p class="muted">
+          your phone sends barcodes to this app over the network. no app to install on the
+          desktop side — it's already listening.
+        </p>
+        <p class="scan-url-line">
+          <code id="scan-url"></code>
+          <button type="button" id="btn-copy-scan-url" class="tool">copy</button>
+        </p>
+        <details class="menu-help">
+          <summary>set it up on iphone (Shortcuts)</summary>
+          <ol class="muted">
+            <li>open <strong>Shortcuts</strong> → <strong>+</strong> for a new shortcut</li>
+            <li>add the action <strong>Scan QR/Bar Code</strong></li>
+            <li>add <strong>Get Contents of URL</strong> and paste the address above as the URL</li>
+            <li>drag the <em>Scanned Code</em> variable to the very end, after <code>code=</code></li>
+            <li>add <strong>Show Notification</strong> with <em>Contents of URL</em> as the body</li>
+            <li>name it, then add it to your home screen so it's one tap away</li>
+          </ol>
+          <p class="muted">
+            iOS asks for “local network” permission the first time you run it — allow it.
+          </p>
+        </details>
+        <details class="menu-help">
+          <summary>set it up on android</summary>
+          <p class="muted">
+            same idea with any HTTP-shortcut app: scan a barcode, then GET the address above
+            with the scanned code appended. <em>HTTP Shortcuts</em> (free, F-Droid/Play) does
+            both in one action — add a shortcut with the URL above, tick “scan barcode” as the
+            variable source, and put that variable after <code>code=</code>.
+          </p>
+        </details>
+        <details class="menu-help">
+          <summary>if scans don't arrive</summary>
+          <p class="muted" id="scan-diagnostics"></p>
+        </details>
       </div>
 
-      <div class="menu-section" id="phone-scan-section" hidden>
-        <span class="panel-label">scan from your iphone</span>
-        <p class="muted">no app needed — the Shortcuts app scans with the native camera and sends barcodes straight here. one-time setup:</p>
-        <ol id="phone-scan-steps" class="muted">
-          <li>open <strong>Shortcuts</strong> on the iphone → <strong>+</strong> new shortcut</li>
-          <li>add action <strong>Scan QR/Bar Code</strong></li>
-          <li>add action <strong>Get Contents of URL</strong>, set the URL to
-            <code id="scan-url"></code>
-            and put the <em>Scanned Code</em> variable after <code>code=</code></li>
-          <li>add action <strong>Show Notification</strong> with <em>Contents of URL</em> as the body</li>
-          <li>name it "shelf scan", add it to the home screen</li>
-        </ol>
-        <p class="muted" id="phone-scan-status"></p>
-      </div>
-
-      <div class="menu-section">
-        <span class="panel-label">housekeeping</span>
-        <div class="dlg-actions">
-          <button type="button" id="btn-fetch-missing" class="tool">fetch missing covers &amp; details</button>
+      <div class="menu-section" id="section-keys" hidden>
+        <span class="panel-label">api keys</span>
+        <div class="key-row">
+          <label class="field grow">
+            <span>tmdb <span class="muted">— posters, cast &amp; details</span></span>
+            <span class="joined">
+              <input id="tmdb-key" autocomplete="off" />
+              <button type="button" id="btn-save-key" class="tool">save</button>
+            </span>
+          </label>
         </div>
-        <p class="muted">fills in art, director, runtime and genres for movies that don't have them yet.</p>
+        <p class="muted" id="tmdb-key-status"></p>
+        <div class="key-row">
+          <label class="field grow">
+            <span>upcmdb <span class="muted">— extra barcode lookups</span></span>
+            <span class="joined">
+              <input id="upcmdb-key" autocomplete="off" />
+              <button type="button" id="btn-save-upcmdb-key" class="tool">save</button>
+            </span>
+          </label>
+        </div>
+        <p class="muted" id="upcmdb-key-status"></p>
+        <details class="menu-help">
+          <summary>where do these come from?</summary>
+          <p class="muted">
+            both are free and optional. <strong>tmdb</strong>: make an account at
+            themoviedb.org, then Settings → API → request an API key (v3 auth). without it
+            you still get box art from blu-ray.com, just no cast/genre/overview autofill.
+          </p>
+          <p class="muted">
+            <strong>upcmdb</strong>: sign up at upcmdb.com for a free key (500 lookups a
+            month). it's only used as a fallback when the keyless barcode service has run out
+            of its daily quota.
+          </p>
+        </details>
+      </div>
+
+      <div class="menu-section" id="section-maintain" hidden>
+        <span class="panel-label">maintenance</span>
+        <div class="dlg-actions">
+          <button type="button" id="btn-fetch-missing" class="tool">fill in missing covers &amp; details</button>
+        </div>
+        <p class="muted">
+          looks up art, director, runtime and genres for anything still missing them, and
+          downloads every cover into the local cache.
+        </p>
+      </div>
+
+      <div class="menu-section">
+        <span class="panel-label">backup &amp; export</span>
+        <div class="dlg-actions">
+          <button type="button" id="btn-export" class="tool">save a backup…</button>
+          <button type="button" id="btn-import" class="tool">restore from a backup…</button>
+          <button type="button" id="btn-export-csv" class="tool">export as csv…</button>
+          <input type="file" id="import-file" accept=".json,application/json" hidden />
+        </div>
+        <p class="muted">
+          a backup is a plain JSON file. restoring merges it in — existing entries are left
+          exactly as they are, never overwritten.
+        </p>
       </div>
 
       <div class="menu-section muted" id="about-line"></div>
     </dialog>
+
+    <!-- context menu (right-click on desktop, long-press on the phone) -->
+    <div id="ctx-menu" hidden></div>
+
+    <!-- calendar popover for the watch-history date field -->
+    <div id="cal-pop" hidden></div>
 
     <!-- window resize grips (desktop only; no native decorations) -->
     <div class="grip" data-dir="North" hidden></div>

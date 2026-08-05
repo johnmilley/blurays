@@ -1,23 +1,74 @@
 // Storage adapter. Under Tauri every call goes to the Rust/SQLite backend —
 // the only runtime that can write. The browser/PWA side is read-only: it's
 // a static page fed by ui/movies.json, which the desktop app publishes (see
-// the "mobile web view" menu section and src-tauri/src/publish.rs). Both
+// the "phone / web view" menu section and src-tauri/src/publish.rs). Both
 // sides expose the same movie shape:
 //   { id, title, year, format, barcode, poster, director, runtime,
-//     notes, watched, added_at }
+//     genres, overview, notes, last_watched, watches, rounded,
+//     cover, added_at }
+// `watches` is the whole story on watching: an array of
+// { date: "YYYY-MM-DD" | null, note: string | null }. A movie is watched
+// when that array isn't empty — there is no separate flag. `last_watched`
+// is the newest date in it, kept for older snapshots/backups.
+// `rounded` clips the art's corners to the blu-ray case shape.
+// `cover` is the filename of the locally cached copy of `poster` —
+// downloaded by the desktop (cache_cover), served to its webview by the
+// scan server, and copied into ui/covers/ on publish for the phone.
 
 export const isTauri = !!window.__TAURI__;
 
 const invoke = isTauri ? window.__TAURI__.core.invoke : null;
 
-export async function listMovies() {
-  if (isTauri) return invoke("list_movies");
-  try {
-    const res = await fetch("./movies.json", { cache: "no-store" });
-    return res.ok ? await res.json() : [];
-  } catch {
-    return [];
+// ------------------------------------------------------------ watches
+
+/** Watch history used to be an array of bare date strings, and before that
+ * a `watched` boolean. Published snapshots and backup files still carry
+ * those shapes, so everything that comes in from outside gets coerced to
+ * the { date, note } form once, here, and the rest of the app only ever
+ * sees the current shape. */
+export function normalizeWatches(movie) {
+  const raw = Array.isArray(movie.watches) ? movie.watches : [];
+  let out = raw.map((w) =>
+    typeof w === "string"
+      ? { date: w || null, note: null }
+      : { date: w?.date || null, note: w?.note || null },
+  );
+  // a bare dateless entry only says "seen it, don't know when" — once a
+  // real date turns up alongside it, it's saying nothing
+  if (out.some((w) => w.date)) out = out.filter((w) => w.date || w.note);
+  if (!out.length && (movie.watched || movie.last_watched)) {
+    out = [{ date: movie.last_watched || null, note: null }];
   }
+  return sortWatches(out);
+}
+
+/** Newest first, undated last — the order every view and the editor use. */
+export function sortWatches(watches) {
+  return watches
+    .slice()
+    .sort((a, b) => (b.date ?? "").localeCompare(a.date ?? "") || 0);
+}
+
+/** Watched means "has been watched at least once" — nothing else. */
+export const isWatched = (movie) => (movie.watches?.length ?? 0) > 0;
+
+/** The most recent dated watch, or null when every entry is undated. */
+export const lastWatched = (movie) =>
+  movie.watches?.map((w) => w.date).filter(Boolean).sort().pop() ?? null;
+
+export async function listMovies() {
+  const movies = isTauri
+    ? await invoke("list_movies")
+    : await (async () => {
+        try {
+          const res = await fetch("./movies.json", { cache: "no-store" });
+          return res.ok ? await res.json() : [];
+        } catch {
+          return [];
+        }
+      })();
+  for (const m of movies) m.watches = normalizeWatches(m);
+  return movies;
 }
 
 export async function addMovie(movie) {
@@ -41,6 +92,34 @@ export async function setSetting(key, value) {
   return invoke("set_setting", { key, value });
 }
 
+/** Open a web page: system browser on desktop, a new tab in the PWA. */
+export function openUrl(url) {
+  if (isTauri) return invoke("open_url", { url });
+  window.open(url, "_blank", "noopener");
+}
+
+// ------------------------------------------------------------ cover cache
+
+// Desktop reads cached covers off the scan server (same app, loopback);
+// the PWA gets them same-origin from ui/covers/, published alongside
+// movies.json.
+const COVER_BASE = isTauri ? "http://127.0.0.1:7788/covers/" : "./covers/";
+
+/** Image sources for a movie, best first: local cached file, then the
+ * remote poster URL. The <img> error handler walks this list. */
+export function coverSources(movie) {
+  const out = [];
+  if (movie.cover) out.push(COVER_BASE + movie.cover);
+  if (movie.poster) out.push(movie.poster);
+  return out;
+}
+
+/** Desktop only: download the movie's poster into the local cover cache.
+ * Idempotent; returns the cached filename (or null if no poster). */
+export async function cacheCover(id) {
+  return invoke("cache_cover", { id });
+}
+
 // ------------------------------------------------------- publish to phone
 
 /** Desktop only: opens a native folder picker and saves the choice as the
@@ -59,7 +138,11 @@ export async function publish() {
 
 // ---------------------------------------------------------- phone scanning
 
-/** Desktop only: { ip, port, token } for the LAN scan endpoint. */
+/** Desktop only: { ip, host, tailscaleHost, tailscaleIp, port, token } for
+ * the scan endpoint. `host` is the mDNS name (e.g. fedora.local); the
+ * tailscale fields are this device's MagicDNS name / tailnet IP, present
+ * only if the `tailscale` CLI is installed and logged in. All besides
+ * `ip` may be null. */
 export async function scanServerInfo() {
   if (!isTauri) return null;
   return invoke("scan_server_info");
@@ -118,7 +201,12 @@ export async function importJson(text) {
       genres: raw.genres ?? null,
       overview: raw.overview ?? null,
       notes: raw.notes || "",
-      watched: !!raw.watched,
+      // handles every historical shape, including a bare `watched` flag
+      watches: normalizeWatches(raw),
+      rounded: !!raw.rounded,
+      // never trust an imported cover filename — the file likely isn't in
+      // this machine's cache; "fetch missing" re-downloads it from poster
+      cover: null,
     };
     await addMovie(movie);
     have.add(keyOf(movie));
