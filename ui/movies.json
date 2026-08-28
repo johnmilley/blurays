@@ -5676,6 +5676,24 @@
     "added_at": "2026-08-04T19:14:13.325Z"
   },
   {
+    "id": 474,
+    "title": "Star Trek: The Next Generation",
+    "year": 1987,
+    "format": "Blu-ray",
+    "barcode": null,
+    "poster": "https://images.static-bluray.com/movies/covers/322557_large.jpg?t=1772592937",
+    "director": "Gene Roddenberry",
+    "runtime": 45,
+    "genres": "Sci-Fi & Fantasy, Action & Adventure, Drama, Mystery",
+    "overview": "Follow the intergalactic adventures of Capt. Jean-Luc Picard and his loyal crew aboard the all-new USS Enterprise NCC-1701D, as they explore new worlds.",
+    "notes": "",
+    "last_watched": null,
+    "watches": [],
+    "rounded": false,
+    "cover": "d5cfdce2e35a28e0.jpg",
+    "added_at": "2026-08-28T15:39:08.885Z"
+  },
+  {
     "id": 456,
     "title": "Star Wars",
     "year": 1977,
