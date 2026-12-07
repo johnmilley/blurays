@@ -21,21 +21,43 @@ pub fn publish(movies: &[db::Movie], repo_path: &str, covers_dir: &Path) -> Resu
         ));
     }
 
-    let json = serde_json::to_string_pretty(movies).map_err(|e| e.to_string())?;
+    // The phone gets thumbnails, not the full scans: the web view is a
+    // search page that shows art at list/sheet size, and the full covers
+    // ran to hundreds of MB in the repo. Each movie's `cover` in the
+    // snapshot is rewritten to its thumbnail's filename; a cover that won't
+    // thumbnail is dropped and the page falls back to the remote poster.
+    let mut snapshot: Vec<db::Movie> = movies.to_vec();
+    let thumbs_dir = crate::thumbs::dir(covers_dir);
+    for m in &mut snapshot {
+        m.cover = m
+            .cover
+            .as_deref()
+            .filter(|c| covers_dir.join(c).is_file())
+            .and_then(|c| crate::thumbs::ensure(covers_dir, c).ok());
+    }
+
+    let json = serde_json::to_string_pretty(&snapshot).map_err(|e| e.to_string())?;
     std::fs::write(ui_dir.join("movies.json"), json)
         .map_err(|e| format!("couldn't write movies.json: {e}"))?;
 
-    // mirror the referenced cover images into ui/covers/ so the phone gets
+    // mirror the referenced thumbnails into ui/covers/ so the phone gets
     // them same-origin (and offline via the service worker); prune files no
     // movie references anymore so the repo doesn't accrete dead art
     let dest = ui_dir.join("covers");
     std::fs::create_dir_all(&dest).map_err(|e| format!("couldn't create ui/covers: {e}"))?;
     let referenced: std::collections::HashSet<&str> =
-        movies.iter().filter_map(|m| m.cover.as_deref()).collect();
+        snapshot.iter().filter_map(|m| m.cover.as_deref()).collect();
     for name in &referenced {
-        let src = covers_dir.join(name);
+        let src = thumbs_dir.join(name);
         let dst = dest.join(name);
-        if src.is_file() && !dst.is_file() {
+        // a thumbnail never changes under the same name, but a full-size
+        // cover published by an older build may sit at this path — replace
+        // anything that isn't byte-for-byte the thumbnail
+        let same = match (std::fs::metadata(&src), std::fs::metadata(&dst)) {
+            (Ok(a), Ok(b)) => a.len() == b.len(),
+            _ => false,
+        };
+        if src.is_file() && !same {
             std::fs::copy(&src, &dst).map_err(|e| format!("couldn't copy {name}: {e}"))?;
         }
     }

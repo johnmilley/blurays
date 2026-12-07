@@ -2,36 +2,58 @@
 
 A no-frills Blu-ray / DVD / 4K collection catalog, in the spirit of CLZ Movies
 but without the clutter. The desktop app is the full catalog manager; the
-phone is input (scan a barcode via Shortcuts) and a read-only browse/search
-view of what's on the shelf. Sibling app to lp, pt, and ved — same design
-language (iA Writer Quattro, warm orange accent, flat panels, custom
-titlebar, quiet scrollbars).
+phone is input (scan a barcode via Shortcuts) and a **search page** over
+what's on the shelf ("do I already have this?"). Design language follows
+pdf-tools (github.com/johnmilley/pdf-tools): named themes over one token
+set with a black/white "system" default, system font, a single 48px toolbar
+of SVG icon buttons, a dropdown ⋯ menu, right-hand drawers, a bottom
+toast, `?` for shortcuts. The old warm-orange iA Writer look survives as
+the "shelf (original)" theme.
+
+**The web page is an afterthought on purpose.** It is a search box, not a
+copy of the desktop app — no views, sorting, filters beyond format, or
+setup. Desktop features don't get mirrored to it; if something would help
+answer "do I own this?" in a store aisle, it can go there, otherwise not.
 
 ## Architecture
 
-One frontend, two very different roles, gated by `store.isTauri`:
+Two pages over one `ui/` folder, sharing tokens, the storage seam and the
+search matcher:
 
 ```
 ui/                  vanilla HTML/CSS/JS — no build step, no framework
-  index.html         single page: toolbar, grid/list, dialogs
-  styles.css         design tokens (:root[data-theme=dark|light]) + all styling
+  app.html           THE DESKTOP APP (tauri.conf.json window url). Toolbar,
+                     filter sidebar, grid/list/csv, details pane, drawers.
+                     Redirects to ./ if opened outside Tauri.
+  index.html         THE WEB PAGE (GitHub Pages root): search box + results
+                     + details sheet, read-only, fed by movies.json
   movies.json        published snapshot of the collection (see below) —
                      committed, overwritten by the desktop's "publish"
+  covers/            published cover *thumbnails* (see cover caching)
+  css/
+    base.css         every theme's tokens + shared primitives (buttons,
+                     icon-btn, seg, menu, dlg, drawer, toast, badge…)
+    app.css          desktop layout and components
+    search.css       web page
   js/
-    main.js          controller: state, wiring, rendering pipeline.
-                     Desktop-only UI (add/edit, movie night, ⋯ menu) is
-                     hidden via store.isTauri; the browser gets a read-only
-                     grid/list/csv + search and a non-editable detail popup.
+    main.js          desktop controller: state, filters/sidebar, rendering
+                     pipeline, details pane, add/edit drawer, menus, stats
+    search.js        web page controller
     store.js         STORAGE ADAPTER — the key seam (see below)
+    match.js         forgiving search (case/accents/punctuation-blind, all
+                     words must match, digit runs match barcodes zero-
+                     insensitively) — used by both pages
     views.js         pure rendering (grid cards, list rows, csv sheet) —
                      every view delegates its events from one listener set
-                     on the container, keyed by data-id (see rendering cost)
+                     on the container, keyed by data-id, and grid/list
+                     nodes are reused across renders (see rendering cost)
     datefield.js     the watch-history date input + calendar popover
     lookup.js        barcode → title (upcitemdb), blu-ray.com box art search
                      (blu-ray/4K *and* DVD sections), TMDB posters/details
-                     and full poster sets — desktop-only, used by add/edit
-    theme.js         dark/light toggle, localStorage-persisted
-  manifest.webmanifest, sw.js   PWA shell (app-shell cache, offline-capable;
+                     and full poster sets — used by add/edit
+    theme.js         CLASSIC script (not a module), loaded in <head> so the
+                     theme applies before first paint; exposes window.Theme
+  manifest.webmanifest, sw.js   web page shell (app-shell cache, offline;
                      movies.json itself is fetched network-first — see below)
   fonts/, icons/     vendored — everything is self-contained, relative paths
 
@@ -39,7 +61,9 @@ src-tauri/           Rust backend for the desktop app
   src/lib.rs         Tauri commands + setup
   src/db.rs          SQLite (rusqlite, bundled) — movies + settings tables
   src/lookup.rs      UPC lookup over ureq (bypasses webview CORS)
-  src/server.rs      LAN scan server (tiny_http, port 7788) — see below
+  src/server.rs      LAN scan server (tiny_http, port 7788) — see below;
+                     also serves /covers/ and /thumbs/ to the webview
+  src/thumbs.rs      ~400px cover thumbnails (image crate) — see below
   src/publish.rs     writes ui/movies.json + git commit/push — see below
 ```
 
@@ -81,11 +105,12 @@ answering "you already have".
 
 **Desktop → phone publishing**: since the phone is read-only, "do I already
 have this" while out and about comes from `ui/movies.json`, a snapshot the
-desktop writes and pushes on demand. ⋯ menu → "set repo folder" (native
-folder picker, saved as the `repo_path` setting) → "publish" invokes
+desktop writes and pushes on demand. ⋯ → "publishing setup…" → "choose repo
+folder…" (native folder picker, saved as the `repo_path` setting) →
+"publish collection now" (also directly in the ⋯ menu) invokes
 `publish_to_repo`, which runs `db::list`, writes `ui/movies.json` in that
 folder, and shells out to `git add / commit / push` (plain `git`, no Rust
-git library). The deployed PWA (GitHub Pages, see `.github/workflows/`)
+git library). The deployed search page (GitHub Pages, see `.github/workflows/`)
 fetches `./movies.json`; `sw.js` treats that one path as network-first
 (falls back to its last cached copy offline) while the rest of the shell
 stays cache-first.
@@ -93,16 +118,15 @@ stays cache-first.
 **The seam:** `ui/js/store.js` detects `window.__TAURI__`. Under Tauri,
 every data call invokes a Rust command backed by SQLite in the app data dir
 (`~/.local/share/com.johnathan.shelf/shelf.db`) — this is the only runtime
-that can write. In a browser, `listMovies()` fetches `./movies.json` and
-every mutating call (`addMovie`, `updateMovie`, …) is simply unreachable —
-gated out at the UI layer since there's no add/edit/scan affordance to
-trigger them.
+that can write. In a browser, `listMovies()` fetches `./movies.json`; the
+search page simply never calls the mutating functions. main.js assumes
+Tauri throughout (app.html never runs anywhere else).
 
 **Movie shape** (both runtimes): `{ id, title, year, format ("4K" |
 "Blu-ray" | "DVD"), barcode, poster, director, runtime, genres, overview,
 notes, last_watched, watches, rounded, added_at }`. IDs are SQLite
 rowids; movies.json carries them through as opaque numbers. The three
-formats are a closed set (`FORMATS` in main.js — filter chips, edit
+formats are a closed set (`FORMATS` in main.js — sidebar filter, edit
 dialog, and both format guessers agree on them); anything else on an old
 row still renders but edits back to Blu-ray. Format guessing always goes
 most-specific first (4K → Blu-ray → DVD), because combo packs read "4K
@@ -164,7 +188,7 @@ with title/year/format, and pasting an image address into the cover url
 field is a normal, supported way to finish the job — the preview and the
 cover cache take it from there.
 
-**Backup** (⋯ menu, desktop-only): plain JSON export/import, separate from
+**Backup** (⋯ menu): plain JSON export/import, separate from
 publishing — import merges (existing entries, matched by barcode else
 title+year, are skipped, never overwritten). This is a safety net, not how
 the phone gets fed; that's `movies.json`, above. Import drops any `cover`
@@ -182,13 +206,27 @@ still pointing at a blu-ray.com `_medium`/`_large` thumbnail to the
 full-size `_front` scan (`upgradePoster`; the cache keys on the URL, so
 the bigger art lands in a fresh file on its own). The desktop webview loads cached files
 from the scan server (`http://127.0.0.1:7788/covers/<file>` — filename
-sanitized, no token needed, immutable cache headers); publish mirrors
-referenced files into `ui/covers/` (pruning unreferenced ones) and
-commits them with movies.json, so the phone loads them same-origin — and
-its service worker caches them for offline. Rendering always falls back:
-local file → remote `poster` URL → text tile (`coverSources` in store.js,
-walked by `posterEl`'s error handler), so a missing/corrupt cache entry
-never blanks a cover that the network could still serve.
+sanitized, no token needed, immutable cache headers).
+
+**Thumbnails are what make the desktop snappy.** The cache averages
+~300 KB a file (blu-ray.com `_front` scans run 1000–2000px; pasted Google
+images can be 2000×2000 PNGs), and decoding hundreds of those for 150px
+cards was the slowness. `thumbs.rs` makes a ≤400×800 copy of each cover in
+`covers/thumbs/` (JPEG q82; PNG only if the cover really uses
+transparency; named after the cover's stem), eagerly in `cache_cover`, in
+a startup backfill thread, and lazily on request at
+`/thumbs/<cover filename>`. Decoding sniffs the bytes, not the extension
+(plenty of `.jpg` URLs serve PNG/WebP). Grid, list and candidate strips
+use thumbnails; the details pane, edit preview and movie night use the
+full file (`coverSources(movie, "thumb" | "full")`). Publish ships only
+thumbnails: each movie's `cover` in the snapshot is rewritten to its
+thumbnail filename and those files are mirrored into `ui/covers/`
+(replacing any old full-size file of the same name, pruning the rest),
+so the phone loads them same-origin and its service worker caches them.
+Rendering always falls back: thumbnail → full cached file → remote
+`poster` URL → text tile (`coverSources`, walked by `posterEl`'s error
+handler), so a missing/corrupt cache entry never blanks a cover that the
+network could still serve.
 
 ## External services (all optional, degrade gracefully)
 
@@ -254,7 +292,7 @@ cd src-tauri && cargo tauri build
 # the rpm/deb under target/release/bundle/ are what matter
 sudo dnf install -y target/release/bundle/rpm/shelf-0.1.0-1.x86_64.rpm
 
-# PWA (read-only phone view) — any static file server over ui/, e.g.
+# web search page — any static file server over ui/, e.g.
 python3 -m http.server -d ui 8080
 ```
 
@@ -264,9 +302,29 @@ desktop app, not just a page reload.
 
 ## Conventions
 
-- Design tokens only — never hard-code colors; add to both themes in
-  `styles.css`. Accent is used sparingly: 4K badges, primary buttons,
-  step numbers, focus.
+- Design tokens only — never hard-code colors; add a token to *every*
+  theme in `css/base.css` (the pdf-tools token names: `--bg --surface
+  --surface-2 --border --muted --fg --accent --on-accent --green --red
+  --heading --brand`). In the default light/dark themes the accent is the
+  foreground colour, so "accent" reads as emphasis, not orange. Accent is
+  used sparingly: 4K badges, primary buttons, step numbers, selection,
+  focus. Native `<select>`s get `appearance: none` and must be wrapped in
+  `.select-wrap` for their chevron (WebKitGTK draws them as grey slabs).
+- Layout (desktop): one toolbar that is also the window's drag region
+  (`data-tauri-drag-region` on the bar and its groups; window buttons at
+  its right end, double-click maximizes; no native decorations) → filter
+  sidebar (F4) | collection | details pane. Click selects a movie and
+  shows it in the details pane; double-click / `e` / Enter edits; `c`
+  opens edit with the lookup already searching ("find cover" / "identify"
+  for unknown scans, which search by barcode). Add/edit and the tools
+  screens (stats, phone scanning, api keys, publishing setup) are
+  right-hand `dialog.drawer`s; movie night and shortcuts are centred
+  `.dlg`s; messages go to the bottom `#toast`, long work shows in the
+  2px `#progress` bar under the toolbar.
+- The filter sidebar shows counts over the whole shelf (not the current
+  filter). "needs attention" = unknown scans + no poster + no year — the
+  clean-up queue after a scanning session. Format and seen/unseen persist
+  in prefs; genre and decade are session-only on purpose.
 - Grid view is about the art: no box/border behind the covers, art is
   bottom-aligned in a 2:3 cell (`.card-art` shrink-wraps the image so the
   format badge anchors to the art, not the empty cell above it), and a
@@ -274,18 +332,16 @@ desktop app, not just a page reload.
   title/year/badge font sizes derive from it with `clamp(calc(...))`.
   Cover art uses `object-fit: contain` (not `cover`) everywhere — box
   art/posters aren't all exactly 2:3, and cropping loses spine/edge
-  detail. List view is tight rows with a small thumbnail, plus a sticky
-  right pane showing the hovered row's cover (hidden under 900px). Csv
-  view is the data instead: no art, a sticky header, and rows that keep
+  detail. List view is tight grid-template rows (thumb, title, year,
+  format, director, runtime, last watched). Csv view is the data instead: no art, a sticky header, and rows that keep
   a fixed grid template so the columns line up without a `<table>` (which
   is also what lets each row carry its own `content-visibility`).
-- Every view has a context menu — right-click on desktop, long-press on
-  touch (views.js `delegate` translates both into the same `onContext`
-  callback and swallows the click that ends a long press). Desktop items:
-  log a watch today, watch history…, round/square the art's corners,
-  edit; both runtimes get "open imdb" (title+year search URL — we don't
-  store IMDb IDs), via `xdg-open` on desktop (`open_url` command) and
-  `window.open` in the PWA.
+- Every view has a context menu — right-click (views.js `delegate` also
+  translates a long press into the same `onContext`). Items: details,
+  edit…, find a better cover… / identify…, log a watch today, watch
+  history…, round/square the art's corners, open imdb (title+year search
+  URL — we don't store IMDb IDs, opened via `xdg-open` / `open_url`),
+  delete…. The web page links to the same IMDb search from its sheet.
 - **Rendering cost is the thing to watch.** At ~400 titles every filter
   keystroke used to rebuild the whole view, so: views delegate events from
   one listener set per container instead of 3+ per card (`delegate` in
@@ -293,41 +349,55 @@ desktop app, not just a page reload.
   `content-visibility: auto` with an `auto` intrinsic size, appends go
   through a DocumentFragment, and search input is debounced 120ms.
   Measured at 380 titles, render + forced layout: grid 41→20ms, list
-  44→34ms, csv 112→35ms. The csv view also skips re-rendering after a cell
-  edit on purpose — the cell already shows the new value, and a rebuild
-  would throw away your place in the sheet.
+  44→34ms, csv 112→35ms. Grid cards and list rows are additionally
+  *reused* between renders (`reuse` in views.js, keyed by id + a
+  signature of every field the node shows), so a keystroke re-orders
+  existing nodes and never re-creates/re-requests/re-decodes an `<img>`;
+  selection is a class toggle (`markSelected`), not a re-render. Search
+  text is folded once per movie object (WeakMap in match.js). Measured at
+  468 titles: full grid render + layout 15–20ms. The csv view also skips
+  re-rendering after a cell edit on purpose — the cell already shows the
+  new value, and a rebuild would throw away your place in the sheet.
 - The csv view is the whole record as a spreadsheet: click a cell to edit
   it in place (one live editor at a time — 400 rows of form controls is
   not a thing to build), Enter commits and steps down the column, Tab
   steps across, Escape backs out. `CSV_COLUMNS` in views.js is the single
   definition of the columns, shared by the view and by `toCsv` (⋯ →
-  export as csv), so the file matches what's on screen. The PWA gets the
-  same sheet without `onEdit`.
+  export as csv), so the file matches what's on screen.
 - All asset/URL paths relative (`./…`) so GitHub Pages hosting of `ui/`
   works from a subpath.
-- Bump the `CACHE` name in `sw.js` when shipping frontend changes, or the
-  installed PWA keeps serving the old shell. `movies.json` itself bypasses
+- Bump the `CACHE` name in `sw.js` when shipping changes to the web page's
+  files (index.html, css/base.css, css/search.css, js/search.js,
+  js/match.js, js/store.js, js/theme.js), or the installed PWA keeps
+  serving the old shell. app.html and its scripts aren't in the SW shell. `movies.json` itself bypasses
   this (network-first, see above) so publishing doesn't need a cache bump.
 - Lowercase UI text; terse labels; no loans. The watch history powers the
-  movie night picker (desktop-only, with an "include films you've already
-  seen" toggle) and the seen/unseen filter chips, and is shown read-only
-  on the phone. No watched dot, checkbox, or one-click toggle anywhere —
+  movie night picker (honours the format/genre/decade filters, with an
+  "include films you've already seen" toggle), the seen/unseen filters,
+  "recently watched" sort and the stats drawer, and is shown read-only on
+  the phone. No watched dot, checkbox, or one-click toggle anywhere —
   logging a watch is a deliberate act with a date attached to it.
-- The ⋯ menu names actions by what they do ("publish collection now",
-  "save a backup…", "fill in missing covers & details"), keeps its
-  instructions generic enough for someone else to follow, and hides every
-  multi-step setup guide behind a `<details>` (`.menu-help`) so the menu
-  is short until you need it.
+- The ⋯ menu is a pdf-tools dropdown (`.menu`, `data-cmd` buttons →
+  `COMMANDS` in main.js) naming actions by what they do ("publish
+  collection now", "save a backup…", "fill in missing covers & details");
+  "…" items open a drawer section. Setup screens keep their instructions
+  generic enough for someone else to follow and hide every multi-step
+  guide behind a `<details>` (`.menu-help`).
+- Keyboard: `/` or ctrl+f search (Enter selects the first hit, Esc
+  clears), ←/→ step the selection, e/Enter edit, c find cover, n add,
+  1/2/3 or g views, F4 sidebar, m movie night, ctrl+Enter saves the edit
+  drawer, ? lists them all (`#dlg-keys` — keep it in step).
 - A modal `<dialog>` renders in the top layer, so anything positioned
   over it (the calendar popover) has to be moved *inside* the dialog or it
   opens invisibly behind the backdrop — see `attachCalendar`. Native
   `<input type="date">` is deliberately not used: its webview picker is
   cramped, and it can't hold the blank value an undated watch needs.
-- Sorting: title / year / recently added, plus a ↓/↑ toolbar button that
-  reverses whichever is active (each sort's "normal" direction is what it
-  was before the button existed: title A→Z, year and added newest-first).
+- Sorting: title / year / recently added / recently watched / runtime,
+  plus a ↓/↑ toolbar button that reverses whichever is active (each sort's
+  "normal" direction: title A→Z, year/added/watched newest-first with
+  never-watched last, runtime shortest-first).
   "genres" in that same dropdown isn't a sort — it's a grouping
-  (`buildGroups` in main.js): movies bucket under their first listed genre
+  (`buildGroups` in main.js; labelled "by genre"): movies bucket under their first listed genre
   ("Action, Sci-Fi" groups under "Action" only — first genre wins, no
   duplicate entries), buckets sort A→Z (reversed by the same toolbar
   button), title-sorted within each bucket, and a "(no genre)" catch-all

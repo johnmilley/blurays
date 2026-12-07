@@ -1,27 +1,61 @@
-// Dark/light theme via a data-theme attribute on <html>. Defaults to the
-// system preference; an explicit toggle wins and persists in localStorage.
+// Themes, the pdf-tools way: <html data-theme="…"> picks a set of tokens
+// (see css/base.css), "system" follows the OS between plain light and dark.
+// This is a classic script loaded in <head> — not a module — so the theme
+// is on the page before first paint instead of flashing in after it.
+"use strict";
 
-const KEY = "shelf.theme";
+window.Theme = (() => {
+  const KEY = "shelf.theme";
+  const THEMES = [
+    ["system", "system (light/dark)"],
+    ["light", "light"],
+    ["dark", "dark"],
+    ["shelf", "shelf (original)"],
+    ["solarized-light", "solarized light"],
+    ["solarized-dark", "solarized dark"],
+    ["nord", "nord"],
+    ["dracula", "dracula"],
+    ["gruvbox", "gruvbox"],
+    ["catppuccin-latte", "catppuccin latte"],
+    ["catppuccin-mocha", "catppuccin mocha"],
+    ["tokyo-night", "tokyo night"],
+  ];
+  const darkQuery = matchMedia("(prefers-color-scheme: dark)");
+  let choice = "system";
+  try {
+    choice = localStorage.getItem(KEY) || "system";
+  } catch {
+    // storage blocked — system it is
+  }
+  if (!THEMES.some(([id]) => id === choice)) choice = "system";
 
-function systemTheme() {
-  return window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
-}
+  function apply() {
+    const root = document.documentElement;
+    root.dataset.theme = choice === "system" ? (darkQuery.matches ? "dark" : "light") : choice;
+    // browser/OS chrome (mobile address bar, PWA title bar) follows along
+    const bg = getComputedStyle(root).getPropertyValue("--bg").trim();
+    for (const m of document.querySelectorAll('meta[name="theme-color"]')) {
+      m.removeAttribute("media");
+      if (bg) m.content = bg;
+    }
+  }
 
-function apply(theme) {
-  document.documentElement.dataset.theme = theme;
-  const meta = document.querySelector('meta[name="theme-color"]');
-  if (meta) meta.content = theme === "light" ? "#ebebe8" : "#18181a";
-}
+  darkQuery.addEventListener("change", () => choice === "system" && apply());
+  apply();
+  // the stylesheet may not have parsed when this first ran
+  document.addEventListener("DOMContentLoaded", apply);
 
-export function initTheme() {
-  apply(localStorage.getItem(KEY) || systemTheme());
-  window.matchMedia("(prefers-color-scheme: light)").addEventListener("change", () => {
-    if (!localStorage.getItem(KEY)) apply(systemTheme());
-  });
-}
-
-export function toggleTheme() {
-  const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
-  localStorage.setItem(KEY, next);
-  apply(next);
-}
+  return {
+    THEMES,
+    get: () => choice,
+    set(id) {
+      choice = id;
+      try {
+        localStorage.setItem(KEY, id);
+      } catch {
+        // ignore
+      }
+      apply();
+    },
+  };
+})();

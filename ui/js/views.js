@@ -2,14 +2,22 @@ import { coverSources, isWatched, lastWatched } from "./store.js";
 
 // Pure rendering: collection → DOM for the grid (art), list, and csv views.
 // Interaction is delegated back to main.js via the callbacks argument:
-//   onOpen(movie)                — click/tap
+//   onOpen(movie)                — click/tap (desktop: select + details pane)
+//   onDouble(movie)              — double-click (desktop: edit)
 //   onContext(movie, x, y)       — right-click, or long-press on touch
 //   onEdit(movie, field, value)  — csv view cell edit (desktop only)
+//   selectedId                   — the movie to mark .is-selected
 //
 // Every view routes events through ONE listener set on its container
 // rather than a handful per card/row: at ~400 titles the per-node
 // attachments were a measurable slice of each re-render, and every filter
 // keystroke re-renders.
+//
+// Grid cards and list rows are also *kept* between renders (see `reuse`):
+// a filter keystroke re-orders and re-attaches the nodes it already has
+// instead of building fresh ones, so the cover <img>s are never re-created,
+// re-requested or re-decoded — which is most of what made typing in the
+// search box feel heavy.
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -23,8 +31,8 @@ function el(tag, className, text) {
  * (coverSources), then gives up to the text tile. `movie.rounded` clips
  * the corners to the blu-ray case shape (kills the stray white background
  * corners a lot of scanned box art has). */
-export function posterEl(movie) {
-  const sources = coverSources(movie);
+export function posterEl(movie, size = "thumb") {
+  const sources = coverSources(movie, size);
   if (!sources.length) return fallbackEl(movie);
   const img = document.createElement("img");
   img.loading = "lazy";
@@ -74,10 +82,17 @@ function itemOf(container, target) {
  * rendered, and (re)point them at the current movie index. Right-click
  * opens the context menu on desktop; touch gets the same menu from a long
  * press, since iOS never fires contextmenu for touches. */
-function delegate(container, itemSel, index, { onOpen, onContext, onHover }) {
+function delegate(container, itemSel, index, { onOpen, onDouble, onContext }) {
   const first = !bindings.has(container);
-  bindings.set(container, { itemSel, index, onOpen, onContext, onHover });
+  bindings.set(container, { itemSel, index, onOpen, onDouble, onContext });
   if (!first) return;
+
+  container.addEventListener("dblclick", (e) => {
+    const b = bindings.get(container);
+    if (!b.onDouble) return;
+    const movie = itemOf(container, e.target);
+    if (movie) b.onDouble(movie);
+  });
 
   let longPressed = false;
 
@@ -104,17 +119,6 @@ function delegate(container, itemSel, index, { onOpen, onContext, onHover }) {
     e.preventDefault();
     b.onContext(movie, e.clientX, e.clientY);
   });
-
-  container.addEventListener(
-    "mouseover",
-    (e) => {
-      const b = bindings.get(container);
-      if (!b.onHover) return;
-      const movie = itemOf(container, e.target);
-      if (movie) b.onHover(movie);
-    },
-    { passive: true },
-  );
 
   let timer = 0;
   let x = 0;
@@ -162,6 +166,43 @@ function eachMovie(groups, index, onGroup, onMovie) {
   }
 }
 
+// ------------------------------------------------------------ node reuse
+
+// container → Map(id → { sig, node }). `sig` is every field the node
+// shows; when it's unchanged the old node is reused as-is.
+const nodeCaches = new WeakMap();
+
+function reuse(container, movie, sig, build) {
+  let cache = nodeCaches.get(container);
+  if (!cache) nodeCaches.set(container, (cache = new Map()));
+  const key = String(movie.id);
+  const hit = cache.get(key);
+  if (hit && hit.sig === sig) return hit.node;
+  const node = build();
+  node.dataset.id = movie.id;
+  cache.set(key, { sig, node });
+  return node;
+}
+
+/** Forget cached nodes for ids that no longer exist (deleted movies). */
+function prune(container, index) {
+  const cache = nodeCaches.get(container);
+  if (!cache || cache.size <= index.size * 2) return;
+  for (const id of cache.keys()) if (!index.has(id)) cache.delete(id);
+}
+
+const sigOf = (m, ...extra) =>
+  [m.title, m.year, m.format, m.cover, m.poster, m.rounded, ...extra].join("\u0001");
+
+/** Toggle the selection mark without a re-render. */
+export function markSelected(container, id) {
+  for (const node of container.querySelectorAll(".is-selected")) node.classList.remove("is-selected");
+  if (id == null) return null;
+  const node = container.querySelector(`[data-id="${id}"]`);
+  node?.classList.add("is-selected");
+  return node;
+}
+
 // ------------------------------------------------------------ grid
 
 /** `groups` is [{ label, movies }] — see main.js buildGroups. A single
@@ -176,80 +217,67 @@ export function renderGrid(container, groups, callbacks) {
     index,
     (label) => frag.append(groupHeader(label)),
     (movie) => {
-      const card = el("div", "card");
-      card.dataset.id = movie.id;
-      const poster = el("div", "card-poster");
-      // the badge anchors to this wrapper, which shrink-wraps the art —
-      // box art is rarely exactly 2:3, and anchoring to the reserved cell
-      // would leave it floating in the empty space above the cover
-      const art = el("div", "card-art");
-      art.append(posterEl(movie), badge(movie.format));
-      poster.append(art);
-      const title = el("div", "card-title", movie.title);
-      title.title = movie.title;
-      card.append(poster, title, el("div", "card-year", movie.year ?? ""));
+      const card = reuse(container, movie, sigOf(movie), () => {
+        const card = el("div", "card");
+        const poster = el("div", "card-poster");
+        // the badge anchors to this wrapper, which shrink-wraps the art —
+        // box art is rarely exactly 2:3, and anchoring to the reserved cell
+        // would leave it floating in the empty space above the cover
+        const art = el("div", "card-art");
+        art.append(posterEl(movie), badge(movie.format));
+        poster.append(art);
+        const title = el("div", "card-title", movie.title);
+        title.title = movie.title;
+        card.append(poster, title, el("div", "card-year", movie.year ?? ""));
+        return card;
+      });
+      card.classList.toggle("is-selected", movie.id === callbacks.selectedId);
       frag.append(card);
     },
   );
 
   container.replaceChildren(frag);
+  prune(container, index);
   delegate(container, ".card", index, callbacks);
 }
 
 // ------------------------------------------------------------ list
 
-/** List view: tight rows on the left, a pane on the right showing the
- * cover art of whichever row the pointer is over (last hovered sticks). */
+/** List view: tight rows — thumbnail, title, year, format, runtime,
+ * director, and whether/when it was last watched. */
 export function renderList(container, groups, callbacks) {
-  const rowsBox = container.querySelector("#list-rows");
-  const pane = container.querySelector("#list-pane");
   const index = new Map();
   const frag = document.createDocumentFragment();
 
-  const showInPane = (movie) => {
-    const art = el("div", "list-pane-art");
-    art.append(posterEl(movie));
-    pane.replaceChildren(
-      art,
-      el("div", "list-pane-title", movie.title),
-      el(
-        "div",
-        "muted",
-        [movie.year, movie.format, movie.runtime && `${movie.runtime} min`]
-          .filter(Boolean)
-          .join(" · "),
-      ),
-    );
-  };
-
-  let first = null;
   eachMovie(
     groups,
     index,
     (label) => frag.append(groupHeader(label)),
     (movie) => {
-      first ??= movie;
-      const row = el("div", "row");
-      row.dataset.id = movie.id;
-      const thumb = el("div", "row-poster");
-      thumb.append(posterEl(movie));
-      row.append(
-        thumb,
-        el("span", "row-title", movie.title),
-        el("span", "row-year", movie.year ?? ""),
-        badge(movie.format),
-        el("span", "row-runtime", movie.runtime ? `${movie.runtime} min` : ""),
-        el("span", "row-notes", movie.notes || ""),
-      );
+      const seen = isWatched(movie) ? (lastWatched(movie) ?? "seen") : "";
+      const row = reuse(container, movie, sigOf(movie, movie.runtime, movie.director, seen), () => {
+        const row = el("div", "row");
+        const thumb = el("div", "row-poster");
+        thumb.append(posterEl(movie));
+        row.append(
+          thumb,
+          el("span", "row-title", movie.title),
+          el("span", "row-year", movie.year ?? ""),
+          badge(movie.format),
+          el("span", "row-director", movie.director ?? ""),
+          el("span", "row-runtime", movie.runtime ? `${movie.runtime} min` : ""),
+          el("span", "row-seen", seen),
+        );
+        return row;
+      });
+      row.classList.toggle("is-selected", movie.id === callbacks.selectedId);
       frag.append(row);
     },
   );
 
-  rowsBox.replaceChildren(frag);
-  delegate(rowsBox, ".row", index, { ...callbacks, onHover: showInPane });
-
-  if (first) showInPane(first);
-  else pane.replaceChildren();
+  container.replaceChildren(frag);
+  prune(container, index);
+  delegate(container, ".row", index, callbacks);
 }
 
 // ------------------------------------------------------------ csv

@@ -5,7 +5,7 @@
 
 There are two halves. The **desktop app** is the real thing: it holds the
 database, looks up discs, finds cover art, and is the only place anything
-can be edited. The **web view** is a read-only copy of your shelf that
+can be edited. The **web view** is a search page over your shelf that
 lives on a URL, so you can check what you own from a phone in a shop.
 Adding discs is done by scanning barcodes with your phone, which sends
 them to the desktop app over your network.
@@ -108,7 +108,7 @@ and sends the number; the desktop looks up the title, adds it, fetches
 cover art, and replies with a line of text your phone shows as a
 notification.
 
-Open **⋯ → add discs by scanning with a phone**. You'll see an address
+Open **⋯ → phone scanning…**. You'll see an address
 like:
 
 ```
@@ -170,13 +170,15 @@ the lookup and fixes the entry in place.
 
 ## 4. Publish the web view
 
-This puts a browsable copy of your collection on the internet, at a URL
-you can open on a phone. It's read-only — no editing, no scanning, just
-"do I own this?".
+This puts a search page over your collection on the internet, at a URL
+you can open on a phone. It's one box — type a title, a director or a
+barcode and it answers "yes — you have it" or "not on the shelf", with a
+tap-for-details sheet. No editing, no browsing modes; that's what the
+desktop app is for.
 
 The mechanism is a static site: the desktop app writes your collection to
-`ui/movies.json`, copies the cover images next to it, and pushes the
-result to GitHub. GitHub Pages serves the `ui/` folder.
+`ui/movies.json`, copies small (~400px) copies of the covers next to it,
+and pushes the result to GitHub. GitHub Pages serves the `ui/` folder.
 
 **One-time setup:**
 
@@ -186,7 +188,7 @@ result to GitHub. GitHub Pages serves the `ui/` folder.
 2. on GitHub: **Settings → Pages → Source → GitHub Actions**
 3. the included workflow at `.github/workflows/pages.yml` handles the rest
    — it publishes the `ui/` directory on every push to `main`
-4. in the app: **⋯ → publish to your phone → choose repo folder…** and
+4. in the app: **⋯ → publishing setup… → choose repo folder…** and
    pick your local checkout — the top level, *not* the `ui` subfolder
 
 **From then on:** hit **publish collection now** whenever you want the
@@ -203,14 +205,24 @@ to the last copy when there isn't.
 
 ## Using it
 
-**Views.** Three of them, cycled with `g`:
+**Views.** Three of them — `1` `2` `3`, or cycle with `g`:
 
-- **grid** — the covers, sized by the toolbar slider
-- **list** — dense rows with the hovered title's art in a side pane
-- **csv** — every field in a spreadsheet. Click a cell to edit it, `Enter`
+- **covers** — the art, sized by the toolbar slider
+- **list** — dense rows: title, year, format, director, runtime, last watched
+- **sheet** — every field in a spreadsheet. Click a cell to edit it, `Enter`
   to commit and drop down a row, `Tab` to move across, `Esc` to cancel.
 
-**Adding by hand.** `+ add` (or `n`). The dialog is in two halves: *look
+**Filters.** The sidebar (`F4`) lists every format, genre and decade with
+its count, plus seen / unseen and **needs attention** — scans nothing
+could identify, and entries still missing a cover or a year. Click to
+filter, click again to clear. Search matches titles, directors, genres,
+notes and barcodes, ignoring case, accents and punctuation.
+
+**Details.** Click a cover to open it in the details pane on the right
+(`←` `→` step through what's on screen); double-click, or `e`, to edit.
+`c` jumps straight to finding a better cover.
+
+**Adding by hand.** `add` (or `n`). The drawer is in two halves: *look
 it up* searches — type a barcode or a title, pick a title to fill in the
 details, pick a cover — and *the entry* is what actually gets saved. Any
 field can be overridden by hand, and pasting an image address into "cover
@@ -222,13 +234,22 @@ and a note ("with dad, projector"). Log one from the right-click menu, or
 open **watch history…** to backfill dates. Leave the date blank if you
 know you've seen it but not when.
 
-**Movie night** picks something at random with a bit of drama, honouring
-the format filter, and skipping what you've already seen unless you tell
-it otherwise.
+**Movie night** (`m`) picks something at random with a bit of drama,
+honouring the format / genre / decade filters, and skipping what you've
+already seen unless you tell it otherwise.
 
-**Right-click** (long-press on a touch screen) anything, in any view, for
-the rest: log a watch, watch history, round the cover's corners, edit,
-open IMDb.
+**Stats** (⋯ → stats…) — counts by format, how much you've actually
+watched, hours of unseen film, decades, genres and most-collected
+directors. Click a row to filter by it.
+
+**Themes** — ⋯ → theme: system (follows the OS), light, dark, the
+original warm "shelf" look, and the usual suspects (solarized, nord,
+dracula, gruvbox, catppuccin, tokyo night). `?` lists the keyboard
+shortcuts.
+
+**Right-click** anything, in any view, for the rest: details, edit, find
+a better cover, log a watch, watch history, round the cover's corners,
+open IMDb, delete.
 
 **Filling gaps.** ⋯ → *fill in missing covers & details* walks the whole
 collection looking up anything still missing art, director, runtime or
@@ -239,11 +260,16 @@ published web view) work offline.
 
 ```
 ui/                vanilla frontend, no build step — also the published site
-  index.html       one page: toolbar, views, dialogs
-  styles.css       design tokens + all styling, dark and light
+  app.html         the desktop app: toolbar, sidebar, views, drawers
+  index.html       the published search page
+  css/base.css     themes (tokens) + shared primitives
+  css/app.css      desktop layout     css/search.css   search page
   js/store.js      the seam: SQLite under the desktop, movies.json in a browser
-  js/main.js       controller
+  js/main.js       desktop controller
+  js/search.js     search page
+  js/match.js      forgiving search matching, shared by both
   js/views.js      grid / list / csv rendering
+  js/theme.js      theme picker
   js/lookup.js     barcode, blu-ray.com and TMDB lookups
   js/datefield.js  the date field and its calendar
   movies.json      published snapshot — written by the desktop app
@@ -251,7 +277,8 @@ src-tauri/src/
   lib.rs           Tauri commands
   db.rs            SQLite schema and migrations
   lookup.rs        barcode lookups (from Rust, to dodge the webview's CORS)
-  server.rs        the port-7788 scan server
+  server.rs        the port-7788 scan server (also serves covers to the app)
+  thumbs.rs        ~400px cover thumbnails
   publish.rs       writes movies.json and pushes it
 ```
 

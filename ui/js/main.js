@@ -1,4 +1,6 @@
-import { initTheme, toggleTheme } from "./theme.js";
+// shelf desktop controller: state, wiring, the rendering pipeline. This is
+// the Tauri app only — the published web page is its own small search page
+// (index.html + js/search.js), not a copy of this one.
 import * as store from "./store.js";
 import {
   lookupBarcode,
@@ -12,24 +14,47 @@ import {
   blurayCover,
   normalizeBarcode,
 } from "./lookup.js";
-import { renderGrid, renderList, renderCsv, toCsv, posterEl } from "./views.js";
+import { renderGrid, renderList, renderCsv, toCsv, posterEl, markSelected } from "./views.js";
 import { attachCalendar, parseDate, todayIso } from "./datefield.js";
+import { matcher } from "./match.js";
 
 const $ = (sel) => document.querySelector(sel);
+const Theme = window.Theme;
 
 const PREFS_KEY = "shelf.prefs.v1";
 
 const VIEWS = ["grid", "list", "csv"];
+const SORTS = ["title", "year", "added", "watched", "runtime", "genres"];
 
 let movies = [];
 const prefs = Object.assign(
-  { view: "grid", format: "all", watched: "all", sort: "title", sortDir: "normal", gridSize: 150 },
+  {
+    view: "grid",
+    format: "all",
+    show: "all", // all | unseen | seen | attention
+    sort: "title",
+    sortDir: "normal",
+    gridSize: 150,
+    sidebar: true,
+  },
   JSON.parse(localStorage.getItem(PREFS_KEY) || "{}"),
 );
 // the old "text" view is now "csv" — don't strand anyone on a saved pref
 // that no longer names a view
 if (!VIEWS.includes(prefs.view)) prefs.view = prefs.view === "text" ? "csv" : "grid";
+// the seen filter used to be `watched: watched | unwatched`
+if (prefs.watched) {
+  prefs.show = { watched: "seen", unwatched: "unseen" }[prefs.watched] ?? "all";
+  delete prefs.watched;
+}
+if (!SORTS.includes(prefs.sort)) prefs.sort = "title";
+
+// genre/decade filters are for the session — coming back next week to a
+// grid silently narrowed to "Horror, 1980s" would read as missing discs
+const filter = { genre: null, decade: null };
 let query = "";
+let selectedId = null; // movie shown in the details pane
+let visible = []; // the movies on screen, in on-screen order (← / → walk it)
 let editing = null; // movie being edited, or null when adding
 let editWatches = []; // working copy of the watch history in the dialog
 
@@ -39,18 +64,44 @@ function savePrefs() {
   localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
 }
 
-let msgTimer = 0;
-function toast(text, isError = false) {
-  const node = $("#status-msg");
+let toastTimer = 0;
+function toast(text, isError = false, ms = 4500) {
+  const node = $("#toast");
   node.textContent = text;
-  node.style.color = isError ? "var(--danger)" : "";
-  clearTimeout(msgTimer);
-  msgTimer = setTimeout(() => (node.textContent = ""), 6000);
+  node.classList.toggle("error", isError);
+  node.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (node.hidden = true), isError ? Math.max(ms, 7000) : ms);
+}
+
+/** The thin bar under the toolbar: `null` hides it, `true` is "busy",
+ * a 0–1 number is a determinate fraction. */
+function progress(value) {
+  const bar = $("#progress");
+  bar.hidden = value == null || value === false;
+  bar.classList.toggle("indeterminate", value === true);
+  bar.firstElementChild.style.width = typeof value === "number" ? `${Math.round(value * 100)}%` : "";
 }
 
 function closeDialog(node) {
   node.closest("dialog")?.close();
 }
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text != null) node.textContent = text;
+  return node;
+}
+
+const svg = (paths) =>
+  `<svg viewBox="0 0 24 24" aria-hidden="true">${paths}</svg>`;
+const ICON = {
+  edit: svg('<path d="M4 20h4L19 9l-4-4L4 16z"/>'),
+  watch: svg('<path d="M5 12l5 5L20 7"/>'),
+  cover: svg('<rect x="4" y="4" width="16" height="16" rx="2"/><circle cx="9" cy="9" r="1.5"/><path d="M20 15l-5-5L5 20"/>'),
+  out: svg('<path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>'),
+};
 
 function findByBarcode(code, excludeId) {
   const norm = normalizeBarcode(code);
@@ -65,28 +116,52 @@ async function reload() {
   render();
 }
 
-// ------------------------------------------------------------ rendering
+// ------------------------------------------------------------ filtering
+
+/** Phone scans that no lookup service recognised land as "unknown (<code>)". */
+const isUnknown = (m) => /^unknown \(/i.test(m.title ?? "");
+
+/** The fix-it queue: entries a scan couldn't identify, or that are still
+ * missing cover art or a year — what "needs attention" in the sidebar
+ * lists, so a scanning session can be cleaned up in one pass. */
+const needsAttention = (m) => isUnknown(m) || !m.poster || !m.year;
+
+const genresOf = (m) =>
+  (m.genres ?? "")
+    .split(",")
+    .map((g) => g.trim())
+    .filter(Boolean);
+
+const decadeOf = (m) => (m.year ? `${Math.floor(m.year / 10) * 10}s` : "no year");
+
+/** Every filter but the search box and the seen/unseen switch — the pool
+ * movie night draws from. */
+function passesShelfFilters(m) {
+  if (prefs.format !== "all" && m.format !== prefs.format) return false;
+  if (filter.genre && !genresOf(m).includes(filter.genre)) return false;
+  if (filter.decade && decadeOf(m) !== filter.decade) return false;
+  return true;
+}
 
 function visibleMovies() {
-  const q = query.trim().toLowerCase();
+  const score = matcher(query);
   let out = movies.filter((m) => {
-    if (prefs.format !== "all" && m.format !== prefs.format) return false;
-    if (prefs.watched === "watched" && !store.isWatched(m)) return false;
-    if (prefs.watched === "unwatched" && store.isWatched(m)) return false;
-    if (
-      q &&
-      !`${m.title} ${m.director ?? ""} ${m.genres ?? ""} ${m.notes ?? ""}`
-        .toLowerCase()
-        .includes(q)
-    )
-      return false;
-    return true;
+    if (!passesShelfFilters(m)) return false;
+    if (prefs.show === "seen" && !store.isWatched(m)) return false;
+    if (prefs.show === "unseen" && store.isWatched(m)) return false;
+    if (prefs.show === "attention" && !needsAttention(m)) return false;
+    return score(m) > 0;
   });
   const byTitle = (a, b) => a.title.localeCompare(b.title, undefined, { sensitivity: "base" });
+  const seenKey = (m) => store.lastWatched(m) ?? (store.isWatched(m) ? "0" : "");
   const cmp = {
     title: byTitle,
     year: (a, b) => (b.year ?? 0) - (a.year ?? 0) || byTitle(a, b),
     added: (a, b) => (b.added_at ?? "").localeCompare(a.added_at ?? "") || byTitle(a, b),
+    // most recently watched first, never-watched last
+    watched: (a, b) => seenKey(b).localeCompare(seenKey(a)) || byTitle(a, b),
+    // shortest first — "what fits in tonight" is the usual question
+    runtime: (a, b) => (a.runtime ?? 1e9) - (b.runtime ?? 1e9) || byTitle(a, b),
     // "genres" isn't a sort — it's a grouping (see buildGroups); within
     // each group, order by title same as everything else
     genres: byTitle,
@@ -108,7 +183,7 @@ function buildGroups(list) {
 
   const groups = new Map();
   for (const m of list) {
-    const key = (m.genres ?? "").split(",")[0].trim() || NO_GENRE;
+    const key = genresOf(m)[0] || NO_GENRE;
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(m);
   }
@@ -119,6 +194,115 @@ function buildGroups(list) {
   if (groups.has(NO_GENRE)) keys.push(NO_GENRE);
   return keys.map((label) => ({ label, movies: groups.get(label) }));
 }
+
+const anyFilter = () =>
+  prefs.format !== "all" || prefs.show !== "all" || filter.genre || filter.decade;
+
+function clearFilters() {
+  prefs.format = "all";
+  prefs.show = "all";
+  filter.genre = filter.decade = null;
+  savePrefs();
+  render();
+}
+
+// ------------------------------------------------------------ sidebar
+
+let showAllGenres = false;
+
+/** The filter sidebar, CLZ-style: every facet with its count. Counts are
+ * over the whole shelf, not the current filter, so they read as facts
+ * about the collection rather than shifting as you click. */
+function renderSidebar() {
+  const box = $("#filters");
+  const frag = document.createDocumentFragment();
+
+  const head = (label, clear) => {
+    const h = el("div", "f-head", label);
+    if (clear) {
+      const b = el("button", null, "clear");
+      b.addEventListener("click", clear);
+      h.append(b);
+    }
+    frag.append(h);
+  };
+  const item = (label, n, pressed, onClick, cls) => {
+    const b = el("button", `f-item${cls ? ` ${cls}` : ""}`);
+    b.setAttribute("aria-pressed", String(pressed));
+    b.append(el("span", null, label), el("span", "n", n === "" ? "" : String(n)));
+    b.addEventListener("click", onClick);
+    frag.append(b);
+  };
+  const setShow = (v) => () => {
+    prefs.show = prefs.show === v ? "all" : v;
+    savePrefs();
+    render();
+  };
+
+  const seen = movies.filter(store.isWatched).length;
+  const attention = movies.filter(needsAttention).length;
+  head("shelf", anyFilter() ? clearFilters : null);
+  item("everything", movies.length, prefs.show === "all" && !anyFilter(), clearFilters);
+  item("unseen", movies.length - seen, prefs.show === "unseen", setShow("unseen"));
+  item("seen", seen, prefs.show === "seen", setShow("seen"));
+  item("needs attention", attention || "", prefs.show === "attention", setShow("attention"), "attention");
+
+  head("format");
+  for (const f of FORMATS_ORDER) {
+    const n = movies.filter((m) => m.format === f).length;
+    if (!n && prefs.format !== f) continue;
+    item(f.toLowerCase(), n, prefs.format === f, () => {
+      prefs.format = prefs.format === f ? "all" : f;
+      savePrefs();
+      render();
+    });
+  }
+
+  const genres = new Map();
+  for (const m of movies) for (const g of genresOf(m)) genres.set(g, (genres.get(g) ?? 0) + 1);
+  if (genres.size) {
+    head("genre");
+    const sorted = [...genres].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+    const TOP = 10;
+    const shown = showAllGenres ? sorted : sorted.slice(0, TOP);
+    if (filter.genre && !shown.some(([g]) => g === filter.genre)) {
+      shown.push(sorted.find(([g]) => g === filter.genre) ?? [filter.genre, 0]);
+    }
+    for (const [g, n] of shown) {
+      item(g.toLowerCase(), n, filter.genre === g, () => {
+        filter.genre = filter.genre === g ? null : g;
+        render();
+      });
+    }
+    if (sorted.length > TOP) {
+      const more = el("button", "f-more", showAllGenres ? "fewer" : `all ${sorted.length} genres…`);
+      more.addEventListener("click", () => {
+        showAllGenres = !showAllGenres;
+        renderSidebar();
+      });
+      frag.append(more);
+    }
+  }
+
+  const decades = new Map();
+  for (const m of movies) decades.set(decadeOf(m), (decades.get(decadeOf(m)) ?? 0) + 1);
+  if (decades.size > 1) {
+    head("decade");
+    const keys = [...decades.keys()].sort((a, b) => (a === "no year") - (b === "no year") || b.localeCompare(a));
+    for (const d of keys) {
+      item(d, decades.get(d), filter.decade === d, () => {
+        filter.decade = filter.decade === d ? null : d;
+        render();
+      });
+    }
+  }
+
+  box.replaceChildren(frag);
+}
+
+const FORMATS_ORDER = ["4K", "Blu-ray", "DVD"];
+
+// ------------------------------------------------------------ rendering
 
 function render() {
   const list = visibleMovies();
@@ -131,41 +315,70 @@ function render() {
   rows.hidden = prefs.view !== "list" || !list.length;
   csv.hidden = prefs.view !== "csv" || !list.length;
   empty.hidden = !!list.length;
-  if (!list.length && movies.length) {
-    $("#empty-message").textContent = "No matches.";
-    $("#btn-add-empty").hidden = true;
-  } else {
-    $("#empty-message").textContent = store.isTauri
-      ? "Nothing here yet."
-      : "Nothing here yet — scan some discs at home and publish from the desktop app.";
-    $("#btn-add-empty").hidden = !store.isTauri;
-  }
+  if (!list.length) renderEmpty();
 
-  const callbacks = store.isTauri
-    ? { onOpen: openEdit, onContext: showContextMenu }
-    : { onOpen: showDetail, onContext: showContextMenu };
   const groups = buildGroups(list);
+  visible = groups.flatMap((g) => g.movies);
+  const callbacks = {
+    onOpen: (m) => selectMovie(m),
+    onDouble: (m) => openEdit(m),
+    onContext: showContextMenu,
+    selectedId,
+  };
   if (prefs.view === "grid") renderGrid(grid, groups, callbacks);
   else if (prefs.view === "list") renderList(rows, groups, callbacks);
   else {
     renderCsv(csv, groups, {
       onContext: showContextMenu,
-      // editing writes straight through; the PWA has nothing to write to
-      onEdit: store.isTauri ? saveCell : null,
-      onOpenRow: showDetail,
-      onOpenWatches: store.isTauri ? (m) => openEdit(m, { focus: "watches" }) : showDetail,
+      // editing writes straight through
+      onEdit: saveCell,
+      onOpenRow: selectMovie,
+      onOpenWatches: (m) => openEdit(m, { focus: "watches" }),
     });
   }
 
-  for (const chip of document.querySelectorAll("[data-view]")) {
-    chip.classList.toggle("selected", chip.dataset.view === prefs.view);
+  for (const b of document.querySelectorAll("[data-view]")) {
+    b.setAttribute("aria-pressed", String(b.dataset.view === prefs.view));
   }
   $("#grid-size").hidden = prefs.view !== "grid";
 
-  const unseen = movies.filter((m) => !store.isWatched(m)).length;
-  const shown = list.length === movies.length ? "" : `${list.length} shown · `;
-  $("#status-counts").textContent =
-    `${shown}${movies.length} title${movies.length === 1 ? "" : "s"} · ${unseen} unseen`;
+  $("#count").textContent =
+    list.length === movies.length
+      ? `${movies.length} title${movies.length === 1 ? "" : "s"}`
+      : `${list.length} of ${movies.length}`;
+
+  renderSidebar();
+  // the pane follows the data (an edit, a phone scan's enrichment) but not
+  // the filters — narrowing the grid shouldn't throw away what you're reading
+  if (selectedId != null) {
+    const m = movies.find((mv) => mv.id === selectedId);
+    if (m) renderDetail(m);
+    else closeDetail();
+  }
+}
+
+function renderEmpty() {
+  const actions = $("#empty-actions");
+  actions.replaceChildren();
+  const button = (label, fn, primary) => {
+    const b = el("button", primary ? "primary" : null, label);
+    b.addEventListener("click", fn);
+    actions.append(b);
+  };
+  if (!movies.length) {
+    $("#empty-message").textContent =
+      "nothing here yet. scan a disc with your phone, or add one by hand.";
+    button("add a movie", () => openAdd(), true);
+    button("phone scanning…", () => openPanel("scan"));
+  } else {
+    $("#empty-message").textContent = query
+      ? `nothing on the shelf matches “${query}”.`
+      : "nothing matches these filters.";
+    if (anyFilter()) button("clear filters", clearFilters, true);
+    if (query) {
+      button(`add “${query}”…`, () => openAdd({ title: query }), !anyFilter());
+    }
+  }
 }
 
 /** Commit one csv-view cell edit. Numeric columns take a blank as "unset"
@@ -194,6 +407,125 @@ function addWatch(movie, date, note) {
   }
   movie.watches = store.sortWatches(watches);
   movie.last_watched = store.lastWatched(movie);
+}
+
+async function logWatchToday(movie) {
+  addWatch(movie, todayIso(), null);
+  await store.updateMovie(movie);
+  toast(`logged a watch of “${movie.title}”`);
+  render();
+}
+
+// ------------------------------------------------------------ details pane
+
+function currentContainer() {
+  return $(`#${prefs.view}`);
+}
+
+/** Select a movie: mark it in the view and show it in the details pane. */
+function selectMovie(movie, { scroll = false } = {}) {
+  selectedId = movie.id;
+  const node = markSelected(currentContainer(), movie.id);
+  if (scroll) node?.scrollIntoView({ block: "nearest" });
+  renderDetail(movie);
+}
+
+function closeDetail() {
+  selectedId = null;
+  $("#detail").hidden = true;
+  markSelected(currentContainer(), null);
+}
+
+/** ← / → through whatever is on screen, in on-screen order. */
+function stepSelection(delta) {
+  if (!visible.length) return;
+  const i = visible.findIndex((m) => m.id === selectedId);
+  const next = i < 0 ? (delta > 0 ? 0 : visible.length - 1) : i + delta;
+  if (next >= 0 && next < visible.length) selectMovie(visible[next], { scroll: true });
+}
+
+function imdbUrl(movie) {
+  const q = `${movie.title}${movie.year ? ` ${movie.year}` : ""}`;
+  return `https://www.imdb.com/find/?q=${encodeURIComponent(q)}&s=tt`;
+}
+
+function renderDetail(movie) {
+  const pane = $("#detail");
+  pane.hidden = false;
+  const fmt = $("#detail-format");
+  fmt.replaceChildren(el("span", `badge f${movie.format}`, movie.format));
+
+  const body = $("#detail-body");
+  const frag = document.createDocumentFragment();
+
+  const art = el("div", "d-art");
+  art.append(posterEl(movie, "full"));
+  frag.append(art);
+
+  frag.append(el("div", "d-title", movie.title));
+  frag.append(
+    el(
+      "div",
+      "d-meta",
+      [movie.year, movie.runtime && `${movie.runtime} min`, movie.director].filter(Boolean).join(" · "),
+    ),
+  );
+
+  const actions = el("div", "d-actions");
+  const action = (icon, label, title, fn, cls) => {
+    const b = el("button", cls);
+    b.innerHTML = icon;
+    b.append(label);
+    b.title = title;
+    b.addEventListener("click", fn);
+    actions.append(b);
+  };
+  action(ICON.edit, "edit", "edit (e, or double-click)", () => openEdit(movie));
+  action(ICON.cover, isUnknown(movie) ? "identify" : "find cover", "look it up again (c)", () =>
+    openEdit(movie, { focus: "find" }),
+  );
+  action(ICON.watch, "watched today", "log a watch dated today", () => logWatchToday(movie));
+  action(ICON.out, "imdb", "search imdb in the browser", () => store.openUrl(imdbUrl(movie)));
+  frag.append(actions);
+
+  const watches = movie.watches ?? [];
+  const last = store.lastWatched(movie);
+  frag.append(
+    el(
+      "div",
+      `d-seen${watches.length ? "" : " unseen"}`,
+      watches.length
+        ? `seen${watches.length > 1 ? ` ${watches.length}×` : ""}${last ? ` — last ${last}` : ""}`
+        : "not seen yet",
+    ),
+  );
+
+  const section = (label, node) => {
+    const s = el("div", "d-sec");
+    s.append(el("div", "d-label", label), node);
+    frag.append(s);
+  };
+  if (movie.overview) section("overview", el("div", "d-text", movie.overview));
+  if (movie.notes) section("notes", el("div", "d-text", movie.notes));
+  if (watches.some((w) => w.date || w.note) && (watches.length > 1 || watches[0].note)) {
+    const ul = el("ul", "d-watches");
+    for (const w of watches) {
+      const li = el("li");
+      li.append(el("span", "when", w.date ?? "date unknown"), el("span", null, w.note ?? ""));
+      ul.append(li);
+    }
+    section("watch history", ul);
+  }
+
+  const facts = el("dl", "d-facts");
+  const fact = (k, v) => v && facts.append(el("dt", null, k), el("dd", null, String(v)));
+  fact("genres", movie.genres);
+  fact("barcode", movie.barcode);
+  fact("added", movie.added_at?.slice(0, 10));
+  if (facts.childElementCount) section("details", facts);
+
+  body.replaceChildren(frag);
+  body.scrollTop = 0;
 }
 
 // ------------------------------------------------------------ add / edit
@@ -261,6 +593,7 @@ function resetDialog() {
 }
 
 function openAdd(prefill = {}) {
+  hideMenus();
   editing = null;
   resetDialog();
   $("#dlg-movie-title").textContent = "add movie";
@@ -277,6 +610,7 @@ function openAdd(prefill = {}) {
 }
 
 function openEdit(movie, { focus } = {}) {
+  hideMenus();
   editing = movie;
   resetDialog();
   $("#dlg-movie-title").textContent = "edit movie";
@@ -285,14 +619,20 @@ function openEdit(movie, { focus } = {}) {
   form.elements.format.value = FORMATS.includes(movie.format) ? movie.format : "Blu-ray";
   editWatches = store.normalizeWatches(movie).map((w) => ({ ...w }));
   renderWatchList();
-  // the record is what you came for when editing; searching is opt-in
-  setFindOpen(false);
-  $("#find-query").value = movie.title ?? "";
+  // the record is what you came for when editing; searching is opt-in —
+  // unless you came to find a cover / identify a scan, in which case the
+  // search runs straight away (an unknown scan searches by its barcode,
+  // since its "title" is just the barcode in a wrapper)
+  setFindOpen(focus === "find");
+  $("#find-query").value = isUnknown(movie) && movie.barcode ? movie.barcode : (movie.title ?? "");
   syncPosterPreview();
   dlgMovie.showModal();
   if (focus === "watches") {
     $("#watch-section").scrollIntoView({ block: "nearest" });
     $("#watch-date").focus();
+  } else if (focus === "find") {
+    $("#find-query").focus();
+    void runFind();
   }
 }
 
@@ -344,12 +684,23 @@ $("#btn-add-watch").addEventListener("click", () => {
   renderWatchList();
 });
 
+/** The cover beside the entry fields. While the url is still the saved
+ * one, show the locally cached copy (instant) rather than refetching it. */
 function syncPosterPreview() {
   const url = form.elements.poster.value.trim();
   const img = $("#poster-preview");
+  const cached =
+    editing && url && url === editing.poster ? store.coverSources(editing, "full")[0] : null;
   img.hidden = !url;
-  if (url) img.src = url;
+  $("#poster-empty").hidden = !!url;
+  if (url) img.src = cached ?? url;
 }
+$("#poster-preview").addEventListener("error", () => {
+  $("#poster-preview").hidden = true;
+  $("#poster-empty").hidden = false;
+  $("#poster-empty").textContent = "can't load that image";
+});
+$("#poster-preview").addEventListener("load", () => ($("#poster-empty").textContent = "no cover"));
 form.elements.poster.addEventListener("input", syncPosterPreview);
 
 form.addEventListener("submit", async (e) => {
@@ -365,6 +716,7 @@ form.addEventListener("submit", async (e) => {
     toast(`added “${movie.title}”`);
   }
   dlgMovie.close();
+  if (saved?.id != null) selectedId = saved.id;
   await reload();
   // pull the poster into the local cover cache in the background; the
   // remote URL renders in the meantime
@@ -388,7 +740,19 @@ $("#find-query").addEventListener("keydown", (e) => {
   }
 });
 $("#find-toggle").addEventListener("click", () => {
-  setFindOpen($("#find-section").classList.contains("collapsed"));
+  const opening = $("#find-section").classList.contains("collapsed");
+  setFindOpen(opening);
+  // opening it is asking for a search — run one rather than make you
+  // press the button for the title that's already in the box
+  if (opening && $("#art-results").hidden && $("#find-query").value.trim()) void runFind();
+});
+
+// ctrl+enter saves from anywhere in the drawer
+dlgMovie.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+    e.preventDefault();
+    form.requestSubmit();
+  }
 });
 
 // ------------------------------------------------- lookup & art search
@@ -441,8 +805,13 @@ const looksLikeBarcode = (text) => /^\d{8,14}$/.test(text.replace(/[\s-]/g, ""))
 async function runFind() {
   const raw = $("#find-query").value.trim();
   if (!raw) return;
-  if (looksLikeBarcode(raw)) await lookupByBarcode(raw.replace(/[\s-]/g, ""));
-  else await runArtSearch();
+  progress(true);
+  try {
+    if (looksLikeBarcode(raw)) await lookupByBarcode(raw.replace(/[\s-]/g, ""));
+    else await runArtSearch();
+  } finally {
+    progress(null);
+  }
 }
 
 /** Barcode → title, then straight on to the art search for that title. */
@@ -711,142 +1080,606 @@ $("#btn-art-google").addEventListener("click", () => {
   lookupStatus("right-click an image in the browser → copy image address, then paste it into “cover url” below");
 });
 
-// ------------------------------------------------------------ read-only detail (mobile)
-
-const dlgDetail = $("#dlg-detail");
-
-/** Non-editable movie popup for the read-only web view — no camera, no
- * add/edit; discs get added at home via the phone-scan Shortcut. */
-function showDetail(movie) {
-  $("#detail-label").textContent = `${movie.format}${movie.year ? ` · ${movie.year}` : ""}`;
-  const body = $("#detail-body");
-  body.replaceChildren();
-
-  const card = document.createElement("div");
-  card.className = "detail-card";
-  card.append(posterEl(movie));
-
-  const info = document.createElement("div");
-  const t = document.createElement("div");
-  t.textContent = movie.title;
-  t.style.fontWeight = "700";
-  info.append(t);
-  if (movie.director) info.append(el("div", "muted", movie.director));
-  if (movie.runtime) info.append(el("div", "muted", `${movie.runtime} min`));
-  if (movie.genres) info.append(el("div", "muted", movie.genres));
-
-  const watches = movie.watches ?? [];
-  const last = store.lastWatched(movie);
-  info.append(
-    el(
-      "div",
-      "detail-watched",
-      !watches.length
-        ? "not watched yet"
-        : `✓ watched${watches.length > 1 ? ` ${watches.length}×` : ""}${last ? ` — last ${last}` : ""}`,
-    ),
-  );
-  for (const w of watches) {
-    if (w.note) info.append(el("div", "muted", `${w.date ?? "date unknown"} — ${w.note}`));
-  }
-  if (watches.length > 1 && !watches.some((w) => w.note)) {
-    info.append(el("div", "muted", watches.map((w) => w.date ?? "?").join(" · ")));
-  }
-  if (movie.overview) info.append(el("div", "muted", movie.overview));
-  if (movie.notes) info.append(el("div", "muted", movie.notes));
-  card.append(info);
-
-  body.append(card);
-  dlgDetail.showModal();
-}
-
-function el(tag, className, text) {
-  const node = document.createElement(tag);
-  if (className) node.className = className;
-  if (text != null) node.textContent = text;
-  return node;
-}
-
-// ------------------------------------------------------------ context menu
-// Right-click on desktop, long-press on the phone (views.js translates the
-// long press into the same onContext callback).
+// ------------------------------------------------------------ menus
 
 const ctxMenu = $("#ctx-menu");
+const moreMenu = $("#menu-more");
 
-function hideContextMenu() {
+function hideMenus() {
   ctxMenu.hidden = true;
+  moreMenu.hidden = true;
+  $("#btn-more").setAttribute("aria-expanded", "false");
 }
 
-function imdbUrl(movie) {
-  const q = `${movie.title}${movie.year ? ` ${movie.year}` : ""}`;
-  return `https://www.imdb.com/find/?q=${encodeURIComponent(q)}&s=tt`;
+/** Show a .menu at (x, y), clamped inside the window. */
+function placeMenu(menu, x, y) {
+  menu.hidden = false;
+  const { offsetWidth: w, offsetHeight: h } = menu;
+  menu.style.left = `${Math.max(6, Math.min(x, window.innerWidth - w - 6))}px`;
+  menu.style.top = `${Math.max(6, Math.min(y, window.innerHeight - h - 6))}px`;
 }
 
+// Right-click on a movie (long-press on touch — views.js translates it).
 function showContextMenu(movie, x, y) {
+  hideMenus();
   ctxMenu.replaceChildren();
-  const item = (label, fn) => {
-    const btn = el("button", "ctx-item", label);
+  const item = (label, fn, cls) => {
+    const btn = el("button", cls, label);
+    btn.setAttribute("role", "menuitem");
     btn.addEventListener("click", () => {
-      hideContextMenu();
+      hideMenus();
       fn();
     });
     ctxMenu.append(btn);
   };
+  const sep = () => ctxMenu.append(el("hr"));
 
-  if (store.isTauri) {
-    item("log a watch today", async () => {
-      addWatch(movie, todayIso(), null);
-      await store.updateMovie(movie);
-      toast(`logged a watch of “${movie.title}”`);
-      render();
-    });
-    item("watch history…", () => openEdit(movie, { focus: "watches" }));
-    item(movie.rounded ? "square the top corners" : "round the top corners", async () => {
-      movie.rounded = !movie.rounded;
-      await store.updateMovie(movie);
-      render();
-    });
-    item("edit", () => openEdit(movie));
-  } else {
-    item("details", () => showDetail(movie));
-  }
-  item("open imdb", () => store.openUrl(imdbUrl(movie)));
+  item("details", () => selectMovie(movie));
+  item("edit…", () => openEdit(movie));
+  item(isUnknown(movie) ? "identify…" : "find a better cover…", () => openEdit(movie, { focus: "find" }));
+  sep();
+  item("log a watch today", () => logWatchToday(movie));
+  item("watch history…", () => openEdit(movie, { focus: "watches" }));
+  sep();
+  item(movie.rounded ? "square the top corners" : "round the top corners", async () => {
+    movie.rounded = !movie.rounded;
+    await store.updateMovie(movie);
+    render();
+  });
+  item("open imdb ↗", () => store.openUrl(imdbUrl(movie)));
+  sep();
+  item(
+    "delete…",
+    async () => {
+      if (!confirm(`Delete “${movie.title}”?`)) return;
+      await store.deleteMovie(movie.id);
+      toast(`deleted “${movie.title}”`);
+      await reload();
+    },
+    "danger",
+  );
 
-  ctxMenu.hidden = false;
-  // clamp inside the viewport (menu size is known once visible)
-  const { offsetWidth: w, offsetHeight: h } = ctxMenu;
-  ctxMenu.style.left = `${Math.min(x, window.innerWidth - w - 6)}px`;
-  ctxMenu.style.top = `${Math.min(y, window.innerHeight - h - 6)}px`;
+  placeMenu(ctxMenu, x, y);
 }
 
-window.addEventListener("pointerdown", (e) => {
-  if (!ctxMenu.hidden && !ctxMenu.contains(e.target)) hideContextMenu();
-});
-window.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") hideContextMenu();
-});
-$("#collection").addEventListener("scroll", hideContextMenu, { passive: true });
-window.addEventListener("resize", hideContextMenu);
+function toggleMoreMenu() {
+  if (!moreMenu.hidden) return hideMenus();
+  hideMenus();
+  $("#about-line").textContent = `shelf · ${movies.length} titles`;
+  $("#theme-select").value = Theme.get();
+  const r = $("#btn-more").getBoundingClientRect();
+  moreMenu.hidden = false;
+  placeMenu(moreMenu, r.right - moreMenu.offsetWidth, r.bottom + 4);
+  $("#btn-more").setAttribute("aria-expanded", "true");
+}
 
+const COMMANDS = {
+  publish: () => doPublish(),
+  fetch: () => fetchMissing(),
+  night: () => movieNight(),
+  stats: () => openPanel("stats"),
+  scan: () => openPanel("scan"),
+  keys: () => openPanel("keys"),
+  publishing: () => openPanel("publishing"),
+  backup: () => doExport(),
+  restore: () => doImport(),
+  csv: () => doExportCsv(),
+  shortcuts: () => $("#dlg-keys").showModal(),
+};
+
+// ------------------------------------------------------------ tools drawer
+
+const dlgPanel = $("#dlg-panel");
+
+/** One drawer for the stats page and the one-time setup screens; `name`
+ * picks which section shows. */
+async function openPanel(name) {
+  hideMenus();
+  for (const s of dlgPanel.querySelectorAll(".panel-section")) {
+    s.hidden = s.id !== `section-${name}`;
+  }
+  $("#panel-title").textContent = $(`#section-${name}`).dataset.title;
+  if (name === "stats") renderStats();
+  if (name === "keys") {
+    $("#tmdb-key").value = (await store.getSetting("tmdb_key")) || "";
+    $("#tmdb-key-status").textContent = "";
+    $("#upcmdb-key").value = (await store.getSetting("upcmdb_key")) || "";
+    $("#upcmdb-key-status").textContent = "";
+  }
+  if (name === "scan") await fillScanSection();
+  if (name === "publishing") {
+    const repoPath = await store.getSetting("repo_path");
+    $("#repo-path-status").textContent = repoPath
+      ? `publishing to ${repoPath}`
+      : "no repo folder chosen yet — pick one before publishing.";
+    $("#publish-status").textContent = "";
+  }
+  if (!dlgPanel.open) dlgPanel.showModal();
+  dlgPanel.querySelector(".panel-body").scrollTop = 0;
+}
+
+// ------------------------------------------------------------ stats
+
+/** Collection numbers, CLZ/Letterboxd-style: what's on the shelf, how much
+ * of it you've actually watched, and where it clusters. Genre and director
+ * rows are links into the matching filter. */
+function renderStats() {
+  const box = $("#section-stats");
+  const frag = document.createDocumentFragment();
+  const n = movies.length;
+  const seen = movies.filter(store.isWatched);
+  const minutes = (list) => list.reduce((t, m) => t + (m.runtime ?? 0), 0);
+  const unseenHours = Math.round(minutes(movies.filter((m) => !store.isWatched(m))) / 60);
+  const year = String(new Date().getFullYear());
+  const allWatches = movies.flatMap((m) => (m.watches ?? []).map((w) => ({ m, w })));
+  const thisYear = allWatches.filter(({ w }) => w.date?.startsWith(year)).length;
+
+  const tiles = el("div", "stat-tiles");
+  const tile = (value, label) => {
+    const t = el("div", "stat-tile");
+    t.append(el("b", null, String(value)), el("span", null, label));
+    tiles.append(t);
+  };
+  tile(n, "titles");
+  for (const f of FORMATS_ORDER) tile(movies.filter((m) => m.format === f).length, f.toLowerCase());
+  tile(`${n ? Math.round((seen.length / n) * 100) : 0}%`, `seen (${seen.length})`);
+  tile(unseenHours, "hours unseen");
+  tile(thisYear, `watches in ${year}`);
+  frag.append(tiles);
+
+  const bars = (title, rows, onPick) => {
+    if (!rows.length) return;
+    frag.append(el("div", "stat-h", title));
+    const grid = el("div", "bars");
+    const max = Math.max(...rows.map(([, v]) => v));
+    for (const [label, v] of rows) {
+      const name = onPick ? el("button", null, label) : el("span", null, label);
+      if (onPick) name.addEventListener("click", () => onPick(label));
+      const bar = el("div", "bar");
+      const fill = el("i");
+      fill.style.width = `${(v / max) * 100}%`;
+      bar.append(fill);
+      grid.append(name, bar, el("span", "v", String(v)));
+    }
+    frag.append(grid);
+  };
+  const tally = (pick) => {
+    const map = new Map();
+    for (const m of movies) for (const k of pick(m)) map.set(k, (map.get(k) ?? 0) + 1);
+    return [...map].sort((a, b) => b[1] - a[1] || String(a[0]).localeCompare(String(b[0])));
+  };
+
+  const decades = tally((m) => (m.year ? [decadeOf(m)] : [])).sort((a, b) => a[0].localeCompare(b[0]));
+  bars("by decade", decades, (d) => {
+    clearFilters();
+    filter.decade = d;
+    dlgPanel.close();
+    render();
+  });
+  bars("top genres", tally(genresOf).slice(0, 10), (g) => {
+    clearFilters();
+    filter.genre = g;
+    dlgPanel.close();
+    render();
+  });
+  const directors = tally((m) => (m.director ? [m.director] : [])).filter(([, v]) => v > 1);
+  bars("most-collected directors", directors.slice(0, 10), (d) => {
+    clearFilters();
+    $("#search").value = query = d;
+    dlgPanel.close();
+    render();
+  });
+
+  const recent = allWatches
+    .filter(({ w }) => w.date)
+    .sort((a, b) => b.w.date.localeCompare(a.w.date))
+    .slice(0, 10);
+  if (recent.length) {
+    frag.append(el("div", "stat-h", "recently watched"));
+    const ul = el("ul", "recent-watches");
+    for (const { m, w } of recent) {
+      const li = el("li");
+      const title = el("button", "link", m.title);
+      title.addEventListener("click", () => {
+        dlgPanel.close();
+        selectMovie(m);
+      });
+      li.append(el("span", "when", w.date), title);
+      ul.append(li);
+    }
+    frag.append(ul);
+  }
+
+  box.replaceChildren(frag);
+}
+
+// ------------------------------------------------------------ setup screens
+
+/** The scan address, plus the troubleshooting notes that only make sense
+ * once you can see which address this machine actually offers. */
+async function fillScanSection() {
+  try {
+    const { ip, host, tailscaleHost, tailscaleIp, port, token } = await store.scanServerInfo();
+    // preference order: tailscale MagicDNS name (works over the tailnet
+    // from any network the phone is on, not just this wifi, and doesn't
+    // drift with dhcp) > mDNS .local name (same-wifi only, but no app
+    // needed) > raw LAN IP (same-wifi only, and drifts with dhcp)
+    const addr = tailscaleHost ?? host ?? ip;
+    $("#scan-url").textContent = `http://${addr}:${port}/scan?token=${token}&code=`;
+
+    const notes = [];
+    if (tailscaleHost) {
+      notes.push(
+        `this is a tailscale address, so scanning works from any network — but the phone ` +
+          `needs the Tailscale app installed, signed into the same tailnet, and connected.`,
+      );
+    } else {
+      notes.push(
+        `phone and desktop have to be on the same wi-fi for this address to resolve. ` +
+          `installing tailscale on both and signing in gives you an address that works ` +
+          `anywhere, including on cell data.`,
+      );
+    }
+    notes.push(
+      `check the connection by opening http://${addr}:${port}/ in the phone's browser — ` +
+        `it should answer "shelf is listening".`,
+    );
+    if (tailscaleIp && tailscaleIp !== addr) {
+      notes.push(`if the name doesn't resolve, the raw address ${tailscaleIp} works too.`);
+    }
+    notes.push(
+      `if it times out, the desktop firewall is probably closed. on fedora: ` +
+        `sudo firewall-cmd --permanent --add-port=${port}/tcp && sudo firewall-cmd --reload`,
+    );
+    notes.push(`this machine is listening on ${ip}:${port}.`);
+    $("#scan-diagnostics").textContent = notes.join(" ");
+  } catch (e) {
+    $("#scan-url").textContent = "unavailable";
+    $("#scan-diagnostics").textContent = `the scan server didn't start: ${e}`;
+  }
+}
+
+async function setRepoFolder() {
+  const path = await store.pickRepoFolder();
+  if (!path) return;
+  $("#repo-path-status").textContent = `publishing to ${path}`;
+  toast("repo folder set");
+}
+
+let publishing = false;
+
+async function doPublish() {
+  hideMenus();
+  if (publishing) return;
+  if (!(await store.getSetting("repo_path"))) {
+    await openPanel("publishing");
+    toast("choose the repo folder first", true);
+    return;
+  }
+  publishing = true;
+  $("#btn-publish").disabled = true;
+  $("#publish-status").textContent = "publishing…";
+  progress(true);
+  toast("publishing…", false, 60000);
+  try {
+    const result = await store.publish();
+    $("#publish-status").textContent = result;
+    toast(result);
+  } catch (err) {
+    $("#publish-status").textContent = String(err);
+    toast(`publish failed: ${err}`, true);
+  } finally {
+    publishing = false;
+    $("#btn-publish").disabled = false;
+    progress(null);
+  }
+}
+
+async function saveKey() {
+  const key = $("#tmdb-key").value.trim();
+  await store.setSetting("tmdb_key", key);
+  const status = $("#tmdb-key-status");
+  if (!key) {
+    status.textContent = "key cleared";
+    return;
+  }
+  status.textContent = "checking key…";
+  try {
+    status.textContent = (await testTmdbKey(key))
+      ? "✓ key works — posters & details enabled"
+      : "✗ tmdb rejected that key";
+  } catch {
+    status.textContent = "couldn't reach tmdb to verify (saved anyway)";
+  }
+}
+
+async function saveUpcmdbKey() {
+  const key = $("#upcmdb-key").value.trim();
+  await store.setSetting("upcmdb_key", key);
+  $("#upcmdb-key-status").textContent = key ? "key saved" : "key cleared";
+}
+
+function initMenus() {
+  $("#btn-more").addEventListener("click", toggleMoreMenu);
+  moreMenu.addEventListener("click", (e) => {
+    const cmd = e.target.closest("button[data-cmd]")?.dataset.cmd;
+    if (!cmd) return;
+    hideMenus();
+    void COMMANDS[cmd]?.();
+  });
+  const themeSelect = $("#theme-select");
+  themeSelect.innerHTML = Theme.THEMES.map(([id, name]) => `<option value="${id}">${name}</option>`).join("");
+  themeSelect.value = Theme.get();
+  themeSelect.addEventListener("change", () => Theme.set(themeSelect.value));
+
+  window.addEventListener("pointerdown", (e) => {
+    if (!ctxMenu.hidden && !ctxMenu.contains(e.target)) ctxMenu.hidden = true;
+    if (!moreMenu.hidden && !moreMenu.contains(e.target) && !$("#btn-more").contains(e.target)) {
+      hideMenus();
+    }
+  });
+  $("#collection").addEventListener("scroll", () => (ctxMenu.hidden = true), { passive: true });
+  window.addEventListener("resize", hideMenus);
+  window.addEventListener("blur", hideMenus);
+
+  $("#btn-set-repo").addEventListener("click", setRepoFolder);
+  $("#btn-publish").addEventListener("click", doPublish);
+  $("#btn-copy-scan-url").addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText($("#scan-url").textContent);
+      toast("scan address copied");
+    } catch {
+      // clipboard blocked — the address is selectable on screen anyway
+      toast("couldn't copy — select the address and copy it by hand", true);
+    }
+  });
+  $("#btn-save-key").addEventListener("click", saveKey);
+  $("#tmdb-key").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      saveKey();
+    }
+  });
+  $("#btn-save-upcmdb-key").addEventListener("click", saveUpcmdbKey);
+  $("#upcmdb-key").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      saveUpcmdbKey();
+    }
+  });
+}
+
+// ------------------------------------------------------------ window chrome
+
+function initWindowChrome() {
+  document.body.classList.add("tauri");
+  const appWindow = window.__TAURI__.window.getCurrentWindow();
+  $("#tb-min").addEventListener("click", () => void appWindow.minimize());
+  $("#tb-max").addEventListener("click", () => void appWindow.toggleMaximize());
+  $("#tb-close").addEventListener("click", () => void appWindow.close());
+  // double-clicking the empty toolbar maximizes, like a native title bar
+  $("#toolbar").addEventListener("dblclick", (e) => {
+    if (e.target.hasAttribute("data-tauri-drag-region")) void appWindow.toggleMaximize();
+  });
+
+  for (const grip of document.querySelectorAll(".grip")) {
+    grip.addEventListener("mousedown", (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      void appWindow.startResizeDragging(grip.dataset.dir);
+    });
+  }
+
+  const syncMaximized = async () =>
+    document.body.classList.toggle("maximized", await appWindow.isMaximized());
+  void appWindow.onResized(() => void syncMaximized());
+  void syncMaximized();
+}
+
+// ------------------------------------------------------------ toolbar
+
+function setView(view) {
+  prefs.view = view;
+  savePrefs();
+  render();
+}
+
+function setSidebar(open) {
+  prefs.sidebar = open;
+  savePrefs();
+  $("#sidebar").hidden = !open;
+  $("#btn-sidebar").setAttribute("aria-pressed", String(open));
+}
+
+function initToolbar() {
+  // a re-render re-lays-out every visible card; at a few hundred titles
+  // that's slower than someone types, so let the keystrokes settle first
+  let searchTimer = 0;
+  $("#search").addEventListener("input", (e) => {
+    query = e.target.value;
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(render, 120);
+  });
+  $("#search").addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && e.target.value) {
+      e.stopPropagation();
+      e.target.value = query = "";
+      render();
+    } else if (e.key === "Enter" && visible.length) {
+      // enter jumps to the first hit
+      selectMovie(visible[0], { scroll: true });
+    }
+  });
+
+  const sort = $("#sort");
+  sort.value = prefs.sort;
+  sort.addEventListener("change", () => {
+    prefs.sort = sort.value;
+    savePrefs();
+    render();
+  });
+
+  const sortDir = $("#btn-sort-dir");
+  const syncSortDir = () => sortDir.classList.toggle("reversed", prefs.sortDir === "reversed");
+  syncSortDir();
+  sortDir.addEventListener("click", () => {
+    prefs.sortDir = prefs.sortDir === "reversed" ? "normal" : "reversed";
+    syncSortDir();
+    savePrefs();
+    render();
+  });
+
+  // grid view is about the art — the slider just scales the covers, and
+  // the card text follows via the --card-min token (see css/app.css)
+  const size = $("#grid-size");
+  size.value = prefs.gridSize;
+  const applyGridSize = () => $("#grid").style.setProperty("--card-min", `${prefs.gridSize}px`);
+  applyGridSize();
+  size.addEventListener("input", () => {
+    prefs.gridSize = Number(size.value);
+    applyGridSize();
+    savePrefs();
+  });
+
+  for (const b of document.querySelectorAll("[data-view]")) {
+    b.addEventListener("click", () => setView(b.dataset.view));
+  }
+
+  setSidebar(prefs.sidebar !== false);
+  $("#btn-sidebar").addEventListener("click", () => setSidebar($("#sidebar").hidden));
+  $("#btn-add").addEventListener("click", () => openAdd());
+  $("#btn-night").addEventListener("click", movieNight);
+  $("#detail-close").addEventListener("click", closeDetail);
+}
+
+function initShortcuts() {
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      if (!ctxMenu.hidden || !moreMenu.hidden) return hideMenus();
+    }
+    if (document.querySelector("dialog[open]")) return;
+    const typing =
+      e.target instanceof HTMLInputElement ||
+      e.target instanceof HTMLTextAreaElement ||
+      e.target instanceof HTMLSelectElement;
+
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
+      e.preventDefault();
+      $("#search").focus();
+      $("#search").select();
+      return;
+    }
+    if (e.key === "F4") {
+      e.preventDefault();
+      setSidebar($("#sidebar").hidden);
+      return;
+    }
+    if (typing || e.ctrlKey || e.metaKey || e.altKey) return;
+    // a focused button owns its own Enter
+    if (e.key === "Enter" && e.target instanceof HTMLButtonElement) return;
+
+    const selected = movies.find((m) => m.id === selectedId);
+    const keys = {
+      "/": () => $("#search").focus(),
+      n: () => openAdd(),
+      m: () => movieNight(),
+      "?": () => $("#dlg-keys").showModal(),
+      g: () => setView(VIEWS[(VIEWS.indexOf(prefs.view) + 1) % VIEWS.length]),
+      1: () => setView("grid"),
+      2: () => setView("list"),
+      3: () => setView("csv"),
+      ArrowRight: () => stepSelection(1),
+      ArrowDown: () => prefs.view !== "grid" && stepSelection(1),
+      ArrowLeft: () => stepSelection(-1),
+      ArrowUp: () => prefs.view !== "grid" && stepSelection(-1),
+      e: () => selected && openEdit(selected),
+      Enter: () => selected && openEdit(selected),
+      c: () => selected && openEdit(selected, { focus: "find" }),
+      Escape: () => {
+        if (selectedId != null) closeDetail();
+        else if (query) {
+          $("#search").value = query = "";
+          render();
+        }
+      },
+    };
+    const fn = keys[e.key];
+    if (!fn) return;
+    // arrow keys in the grid's up/down direction keep scrolling the page
+    if (fn() === false) return;
+    e.preventDefault();
+  });
+}
+
+// ------------------------------------------------------------ boot
+
+window.addEventListener("DOMContentLoaded", async () => {
+  initWindowChrome();
+  initToolbar();
+  initMenus();
+  initShortcuts();
+  attachCalendar($("#watch-date"), $("#btn-watch-cal"));
+
+  for (const btn of document.querySelectorAll("[data-close]")) {
+    btn.addEventListener("click", () => closeDialog(btn));
+  }
+  // drawers close on a click outside them (on the backdrop)
+  for (const d of document.querySelectorAll("dialog.drawer, dialog.dlg")) {
+    d.addEventListener("mousedown", (e) => {
+      if (e.target !== d) return;
+      const r = d.getBoundingClientRect();
+      const inside = e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
+      if (!inside) d.close();
+    });
+  }
+
+  await reload();
+
+  // phone scans land in SQLite from the Rust side; refresh, announce, and
+  // immediately chase down box art/details so it doesn't sit bare until
+  // the next manual "fetch missing" pass. Scans arrive in bursts during a
+  // shelf-cataloging session, so the handlers are chained onto a queue —
+  // each one reloads and re-renders the whole collection, and letting them
+  // overlap made the UI stutter hard mid-batch.
+  let scanChain = Promise.resolve();
+  store.onPhoneScan((movie) => {
+    scanChain = scanChain.then(async () => {
+      await reload();
+      toast(`scanned from phone: ${movie.title} [${movie.format}]`);
+
+      const m = movies.find((mv) => mv.id === movie.id);
+      if (!m) return;
+      try {
+        let changed = false;
+        if (needsEnrichment(m)) {
+          changed = await enrichMovie(m);
+          if (changed) await store.updateMovie(m);
+        }
+        if (await ensureCover(m)) changed = true;
+        if (changed) await reload();
+      } catch {
+        // best-effort — the movie is already on the shelf either way
+      }
+    });
+  });
+});
 // ------------------------------------------------------------ movie night
 
 const dlgNight = $("#dlg-night");
 let nightPick = null;
 let nightTimer = 0;
 
-/** The pool respects the toolbar's format filter, and by default only
- * offers things you haven't seen — the toggle opens it up to the whole
- * shelf when the point of the evening is a favourite, not a discovery. */
+/** The pool respects the sidebar's format/genre/decade filters (so "a
+ * horror film from the 80s" is two clicks), and by default only offers
+ * things you haven't seen — the toggle opens it up to the whole shelf when
+ * the point of the evening is a favourite, not a discovery. */
 function nightCandidates() {
   const rewatch = $("#night-rewatch").checked;
-  return movies.filter(
-    (m) =>
-      (rewatch || !store.isWatched(m)) &&
-      (prefs.format === "all" || m.format === prefs.format),
-  );
+  return movies.filter((m) => (rewatch || !store.isWatched(m)) && passesShelfFilters(m));
 }
 
 function movieNight() {
+  hideMenus();
   $("#night-rewatch").checked = !!prefs.nightRewatch;
   const pool = nightCandidates();
   if (!pool.length) {
@@ -880,7 +1713,7 @@ function roll(pool) {
   const total = 14;
   const spin = () => {
     const m = pool[Math.floor(Math.random() * pool.length)];
-    posterBox.replaceChildren(posterEl(m));
+    posterBox.replaceChildren(posterEl(m, "full"));
     $("#night-title").textContent = m.title;
     $("#night-meta").textContent = [m.year, m.format, m.runtime && `${m.runtime} min`]
       .filter(Boolean)
@@ -921,7 +1754,6 @@ async function doExport() {
     `shelf-backup-${todayIso()}.json`,
     "JSON",
     "json",
-    "application/json",
   );
   if (where) toast(`backed up to ${where}`);
 }
@@ -930,49 +1762,30 @@ async function doExport() {
  * inventory, or anything that isn't this app. */
 async function doExportCsv() {
   const csv = toCsv(visibleMovies());
-  await saveTextFile(csv, `shelf-${todayIso()}.csv`, "CSV", "csv", "text/csv");
-  toast("exported csv");
+  const where = await saveTextFile(csv, `shelf-${todayIso()}.csv`, "CSV", "csv");
+  if (where) toast(`exported ${where}`);
 }
 
-/** Native save dialog on the desktop, a download in the browser. */
-async function saveTextFile(text, name, filterName, ext, mime) {
-  if (store.isTauri) {
-    const path = await window.__TAURI__.dialog.save({
-      defaultPath: name,
-      filters: [{ name: filterName, extensions: [ext] }],
-    });
-    if (!path) return null;
-    await window.__TAURI__.core.invoke("write_file", { path, contents: text });
-    return path;
-  }
-  const url = URL.createObjectURL(new Blob([text], { type: mime }));
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = name;
-  a.click();
-  URL.revokeObjectURL(url);
-  return name;
+/** Native save dialog; returns the chosen path, or null if cancelled. */
+async function saveTextFile(text, name, filterName, ext) {
+  const path = await window.__TAURI__.dialog.save({
+    defaultPath: name,
+    filters: [{ name: filterName, extensions: [ext] }],
+  });
+  if (!path) return null;
+  await window.__TAURI__.core.invoke("write_file", { path, contents: text });
+  return path;
 }
 
 async function doImport() {
-  if (store.isTauri) {
-    const path = await window.__TAURI__.dialog.open({
-      multiple: false,
-      filters: [{ name: "JSON", extensions: ["json"] }],
-    });
-    if (!path) return;
-    const text = await window.__TAURI__.core.invoke("read_file", { path });
-    await finishImport(text);
-  } else {
-    $("#import-file").click();
-  }
+  const path = await window.__TAURI__.dialog.open({
+    multiple: false,
+    filters: [{ name: "JSON", extensions: ["json"] }],
+  });
+  if (!path) return;
+  const text = await window.__TAURI__.core.invoke("read_file", { path });
+  await finishImport(text);
 }
-
-$("#import-file").addEventListener("change", async (e) => {
-  const file = e.target.files[0];
-  e.target.value = "";
-  if (file) await finishImport(await file.text());
-});
 
 async function finishImport(text) {
   try {
@@ -1065,6 +1878,8 @@ async function enrichMovie(m) {
 
 /** Fill in missing posters/details across the collection, and download
  * every poster into the local cover cache. */
+let fetching = false;
+
 async function fetchMissing() {
   const needsWork = (m) => needsEnrichment(m) || needsCover(m) || needsUpgrade(m);
   const ids = movies.filter(needsWork).map((m) => m.id);
@@ -1072,9 +1887,8 @@ async function fetchMissing() {
     toast("nothing missing — the shelf is fully dressed");
     return;
   }
-  const btn = $("#btn-fetch-missing");
-  btn.disabled = true;
-  btn.textContent = "working…";
+  if (fetching) return toast("already filling in — see the bar under the toolbar");
+  fetching = true;
   let touched = 0;
   try {
     for (let i = 0; i < ids.length; i++) {
@@ -1085,6 +1899,7 @@ async function fetchMissing() {
       // fixed by hand on one of the still-queued entries)
       const m = movies.find((mv) => mv.id === ids[i]);
       if (!m || !needsWork(m)) continue;
+      progress(i / ids.length);
       toast(`fetching ${i + 1}/${ids.length}: ${m.title}…`);
       let changed = upgradePoster(m);
       if (needsEnrichment(m)) changed = (await enrichMovie(m)) || changed;
@@ -1094,340 +1909,9 @@ async function fetchMissing() {
       await new Promise((r) => setTimeout(r, 350)); // be polite to the sources
     }
   } finally {
-    btn.disabled = false;
-    btn.textContent = "fill in missing covers & details";
+    fetching = false;
+    progress(null);
   }
   toast(`updated ${touched} of ${ids.length} movies`);
   await reload();
 }
-
-// ------------------------------------------------------------ tauri chrome
-
-function initWindowChrome() {
-  if (!store.isTauri) return;
-  document.body.classList.add("tauri");
-  $("#titlebar-buttons").hidden = false;
-  for (const grip of document.querySelectorAll(".grip")) grip.hidden = false;
-
-  const appWindow = window.__TAURI__.window.getCurrentWindow();
-  $("#tb-min").addEventListener("click", () => void appWindow.minimize());
-  $("#tb-max").addEventListener("click", () => void appWindow.toggleMaximize());
-  $("#tb-close").addEventListener("click", () => void appWindow.close());
-
-  for (const grip of document.querySelectorAll(".grip")) {
-    grip.addEventListener("mousedown", (e) => {
-      if (e.button !== 0) return;
-      e.preventDefault();
-      void appWindow.startResizeDragging(grip.dataset.dir);
-    });
-  }
-
-  const syncMaximized = async () =>
-    document.body.classList.toggle("maximized", await appWindow.isMaximized());
-  void appWindow.onResized(() => void syncMaximized());
-  void syncMaximized();
-}
-
-// ------------------------------------------------------------ wiring
-
-function initToolbar() {
-  // a re-render rebuilds every visible card; at a few hundred titles that's
-  // slower than someone types, so let the keystrokes settle first
-  let searchTimer = 0;
-  $("#search").addEventListener("input", (e) => {
-    query = e.target.value;
-    clearTimeout(searchTimer);
-    searchTimer = setTimeout(render, 120);
-  });
-
-  for (const chip of document.querySelectorAll("[data-format]")) {
-    chip.addEventListener("click", () => {
-      prefs.format = chip.dataset.format;
-      document.querySelectorAll("[data-format]").forEach((c) => c.classList.toggle("selected", c === chip));
-      savePrefs();
-      render();
-    });
-    chip.classList.toggle("selected", chip.dataset.format === prefs.format);
-  }
-
-  for (const chip of document.querySelectorAll("[data-watched]")) {
-    chip.addEventListener("click", () => {
-      prefs.watched = chip.dataset.watched;
-      document.querySelectorAll("[data-watched]").forEach((c) => c.classList.toggle("selected", c === chip));
-      savePrefs();
-      render();
-    });
-    chip.classList.toggle("selected", chip.dataset.watched === prefs.watched);
-  }
-
-  const sort = $("#sort");
-  sort.value = prefs.sort;
-  if (sort.value !== prefs.sort) sort.value = prefs.sort = "title"; // stale pref
-  sort.addEventListener("change", () => {
-    prefs.sort = sort.value;
-    savePrefs();
-    render();
-  });
-
-  const sortDir = $("#btn-sort-dir");
-  const syncSortDir = () => {
-    sortDir.textContent = prefs.sortDir === "reversed" ? "↑" : "↓";
-    sortDir.classList.toggle("selected", prefs.sortDir === "reversed");
-  };
-  syncSortDir();
-  sortDir.addEventListener("click", () => {
-    prefs.sortDir = prefs.sortDir === "reversed" ? "normal" : "reversed";
-    syncSortDir();
-    savePrefs();
-    render();
-  });
-
-  // grid view is about the art — the slider just scales the covers, and
-  // the card text follows via the --card-min token (see styles.css)
-  const size = $("#grid-size");
-  size.value = prefs.gridSize;
-  const applyGridSize = () => {
-    $("#grid").style.setProperty("--card-min", `${prefs.gridSize}px`);
-  };
-  applyGridSize();
-  size.addEventListener("input", () => {
-    prefs.gridSize = Number(size.value);
-    applyGridSize();
-    savePrefs();
-  });
-
-  for (const chip of document.querySelectorAll("[data-view]")) {
-    chip.addEventListener("click", () => {
-      prefs.view = chip.dataset.view;
-      savePrefs();
-      render();
-    });
-  }
-
-  $("#btn-theme").addEventListener("click", toggleTheme);
-
-  // add/edit, movie night, and the ⋯ menu are desktop-only — the phone view
-  // is a read-only browse of what's already on the shelf, kept up to date
-  // by the desktop's "publish" button rather than editing on the go
-  if (store.isTauri) {
-    $("#btn-add").hidden = false;
-    $("#btn-night").hidden = false;
-    $("#btn-menu").hidden = false;
-    $("#btn-add").addEventListener("click", () => openAdd());
-    $("#btn-add-empty").addEventListener("click", () => openAdd());
-    $("#btn-night").addEventListener("click", movieNight);
-    $("#btn-menu").addEventListener("click", () => openMenu());
-  }
-}
-
-async function openMenu() {
-  $("#about-line").textContent =
-    `shelf · ${store.isTauri ? "desktop" : "web view"} · ${movies.length} titles`;
-  // everything except backup needs the desktop's database and network
-  // server behind it; the web view is a read-only mirror
-  for (const id of ["#section-publish", "#section-scan", "#section-keys", "#section-maintain"]) {
-    $(id).hidden = !store.isTauri;
-  }
-  if (store.isTauri) {
-    $("#tmdb-key").value = (await store.getSetting("tmdb_key")) || "";
-    $("#tmdb-key-status").textContent = "";
-    $("#upcmdb-key").value = (await store.getSetting("upcmdb_key")) || "";
-    $("#upcmdb-key-status").textContent = "";
-    await fillScanSection();
-    const repoPath = await store.getSetting("repo_path");
-    $("#repo-path-status").textContent = repoPath
-      ? `publishing to ${repoPath}`
-      : "no repo folder chosen yet — pick one before publishing.";
-    $("#publish-status").textContent = "";
-  }
-  $("#dlg-menu").showModal();
-}
-
-/** The scan address, plus the troubleshooting notes that only make sense
- * once you can see which address this machine actually offers. */
-async function fillScanSection() {
-  try {
-    const { ip, host, tailscaleHost, tailscaleIp, port, token } = await store.scanServerInfo();
-    // preference order: tailscale MagicDNS name (works over the tailnet
-    // from any network the phone is on, not just this wifi, and doesn't
-    // drift with dhcp) > mDNS .local name (same-wifi only, but no app
-    // needed) > raw LAN IP (same-wifi only, and drifts with dhcp)
-    const addr = tailscaleHost ?? host ?? ip;
-    $("#scan-url").textContent = `http://${addr}:${port}/scan?token=${token}&code=`;
-
-    const notes = [];
-    if (tailscaleHost) {
-      notes.push(
-        `this is a tailscale address, so scanning works from any network — but the phone ` +
-          `needs the Tailscale app installed, signed into the same tailnet, and connected.`,
-      );
-    } else {
-      notes.push(
-        `phone and desktop have to be on the same wi-fi for this address to resolve. ` +
-          `installing tailscale on both and signing in gives you an address that works ` +
-          `anywhere, including on cell data.`,
-      );
-    }
-    notes.push(
-      `check the connection by opening http://${addr}:${port}/ in the phone's browser — ` +
-        `it should answer "shelf is listening".`,
-    );
-    if (tailscaleIp && tailscaleIp !== addr) {
-      notes.push(`if the name doesn't resolve, the raw address ${tailscaleIp} works too.`);
-    }
-    notes.push(
-      `if it times out, the desktop firewall is probably closed. on fedora: ` +
-        `sudo firewall-cmd --permanent --add-port=${port}/tcp && sudo firewall-cmd --reload`,
-    );
-    notes.push(`this machine is listening on ${ip}:${port}.`);
-    $("#scan-diagnostics").textContent = notes.join(" ");
-  } catch (e) {
-    $("#scan-url").textContent = "unavailable";
-    $("#scan-diagnostics").textContent = `the scan server didn't start: ${e}`;
-  }
-}
-
-async function setRepoFolder() {
-  const path = await store.pickRepoFolder();
-  if (!path) return;
-  $("#repo-path-status").textContent = `publishing to ${path}`;
-  toast("repo folder set");
-}
-
-async function doPublish() {
-  const btn = $("#btn-publish");
-  btn.disabled = true;
-  $("#publish-status").textContent = "publishing…";
-  try {
-    const result = await store.publish();
-    $("#publish-status").textContent = result;
-    toast(result);
-  } catch (err) {
-    $("#publish-status").textContent = String(err);
-    toast(`publish failed: ${err}`, true);
-  } finally {
-    btn.disabled = false;
-  }
-}
-
-async function saveKey() {
-  const key = $("#tmdb-key").value.trim();
-  await store.setSetting("tmdb_key", key);
-  const status = $("#tmdb-key-status");
-  if (!key) {
-    status.textContent = "key cleared";
-    return;
-  }
-  status.textContent = "checking key…";
-  try {
-    status.textContent = (await testTmdbKey(key))
-      ? "✓ key works — posters & details enabled"
-      : "✗ tmdb rejected that key";
-  } catch {
-    status.textContent = "couldn't reach tmdb to verify (saved anyway)";
-  }
-}
-
-async function saveUpcmdbKey() {
-  const key = $("#upcmdb-key").value.trim();
-  await store.setSetting("upcmdb_key", key);
-  $("#upcmdb-key-status").textContent = key ? "key saved" : "key cleared";
-}
-
-function initMenu() {
-  $("#btn-export").addEventListener("click", doExport);
-  $("#btn-export-csv").addEventListener("click", doExportCsv);
-  $("#btn-import").addEventListener("click", doImport);
-  $("#btn-set-repo").addEventListener("click", setRepoFolder);
-  $("#btn-copy-scan-url").addEventListener("click", async () => {
-    try {
-      await navigator.clipboard.writeText($("#scan-url").textContent);
-      toast("scan address copied");
-    } catch {
-      // clipboard blocked — the address is selectable on screen anyway
-      toast("couldn't copy — select the address and copy it by hand", true);
-    }
-  });
-  $("#btn-publish").addEventListener("click", doPublish);
-  $("#btn-fetch-missing").addEventListener("click", fetchMissing);
-  $("#btn-save-key").addEventListener("click", saveKey);
-  $("#tmdb-key").addEventListener("keydown", (e) => {
-    if (e.key === "Enter") {
-      e.preventDefault();
-      saveKey();
-    }
-  });
-  $("#btn-save-upcmdb-key").addEventListener("click", saveUpcmdbKey);
-  $("#upcmdb-key").addEventListener("keydown", (e) => {
-    if (e.key === "Enter") {
-      e.preventDefault();
-      saveUpcmdbKey();
-    }
-  });
-}
-
-function initShortcuts() {
-  window.addEventListener("keydown", (e) => {
-    if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
-    if (document.querySelector("dialog[open]")) return;
-    if (e.key === "/") {
-      e.preventDefault();
-      $("#search").focus();
-    } else if (e.key === "n" && store.isTauri) {
-      e.preventDefault();
-      openAdd();
-    } else if (e.key === "g") {
-      e.preventDefault();
-      prefs.view = VIEWS[(VIEWS.indexOf(prefs.view) + 1) % VIEWS.length];
-      savePrefs();
-      render();
-    }
-  });
-}
-
-window.addEventListener("DOMContentLoaded", async () => {
-  initTheme();
-  initWindowChrome();
-  initToolbar();
-  initMenu();
-  initShortcuts();
-  attachCalendar($("#watch-date"), $("#btn-watch-cal"));
-
-  for (const btn of document.querySelectorAll("[data-close]")) {
-    btn.addEventListener("click", () => closeDialog(btn));
-  }
-
-  await reload();
-
-  // phone scans land in SQLite from the Rust side; refresh, announce, and
-  // immediately chase down box art/details so it doesn't sit bare until
-  // the next manual "fetch missing" pass. Scans arrive in bursts during a
-  // shelf-cataloging session, so the handlers are chained onto a queue —
-  // each one reloads and re-renders the whole collection, and letting them
-  // overlap made the UI stutter hard mid-batch.
-  let scanChain = Promise.resolve();
-  store.onPhoneScan((movie) => {
-    scanChain = scanChain.then(async () => {
-      await reload();
-      toast(`scanned from phone: ${movie.title} [${movie.format}]`);
-
-      const m = movies.find((mv) => mv.id === movie.id);
-      if (!m) return;
-      try {
-        let changed = false;
-        if (needsEnrichment(m)) {
-          changed = await enrichMovie(m);
-          if (changed) await store.updateMovie(m);
-        }
-        if (await ensureCover(m)) changed = true;
-        if (changed) await reload();
-      } catch {
-        // best-effort — the movie is already on the shelf either way
-      }
-    });
-  });
-
-  if (!store.isTauri && "serviceWorker" in navigator && location.protocol === "https:") {
-    navigator.serviceWorker.register("./sw.js").catch(() => {});
-  }
-});

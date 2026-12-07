@@ -2,6 +2,7 @@ mod db;
 mod lookup;
 mod publish;
 mod server;
+mod thumbs;
 
 use std::sync::{Arc, Mutex};
 
@@ -115,6 +116,10 @@ async fn cache_cover(
             let bytes = lookup::download_image(&url)?;
             std::fs::write(&path, bytes).map_err(|e| format!("couldn't write cover: {e}"))?;
         }
+        // the grid paints the thumbnail, so have it ready before the UI asks
+        if let Err(e) = thumbs::ensure(&dir, &name) {
+            eprintln!("shelf: {e}");
+        }
         if old_cover.as_deref() != Some(name.as_str()) {
             let conn = db.lock().unwrap();
             conn.execute(
@@ -220,6 +225,7 @@ pub fn run() {
             let conn = Arc::new(Mutex::new(conn));
             server::spawn(app.handle().clone(), conn.clone(), token, covers_dir.clone());
             app.manage(Db(conn));
+            thumbs::backfill(covers_dir.clone());
             app.manage(Covers(covers_dir));
             Ok(())
         })

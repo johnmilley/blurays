@@ -100,16 +100,26 @@ export function openUrl(url) {
 
 // ------------------------------------------------------------ cover cache
 
-// Desktop reads cached covers off the scan server (same app, loopback);
-// the PWA gets them same-origin from ui/covers/, published alongside
-// movies.json.
-const COVER_BASE = isTauri ? "http://127.0.0.1:7788/covers/" : "./covers/";
+// Desktop reads cached covers off the scan server (same app, loopback),
+// in two sizes: /thumbs/ is a ~400px copy made by the Rust side
+// (src-tauri/src/thumbs.rs) for card- and row-sized art, /covers/ is the
+// file as downloaded. The web page gets only the thumbnails, same-origin
+// from ui/covers/ — publish rewrites `cover` to the thumbnail's filename.
+const SERVER = "http://127.0.0.1:7788";
 
-/** Image sources for a movie, best first: local cached file, then the
- * remote poster URL. The <img> error handler walks this list. */
-export function coverSources(movie) {
+/** Image sources for a movie, best first. `size` is "thumb" for anything
+ * card-sized (grid, list, candidate strips) or "full" for the big art in
+ * the details pane and movie night. The <img> error handler walks the
+ * list: thumbnail → full cached file → remote poster URL → text tile. */
+export function coverSources(movie, size = "thumb") {
   const out = [];
-  if (movie.cover) out.push(COVER_BASE + movie.cover);
+  if (movie.cover) {
+    if (!isTauri) out.push(`./covers/${movie.cover}`);
+    else {
+      if (size === "thumb") out.push(`${SERVER}/thumbs/${movie.cover}`);
+      out.push(`${SERVER}/covers/${movie.cover}`);
+    }
+  }
   if (movie.poster) out.push(movie.poster);
   return out;
 }

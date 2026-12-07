@@ -105,6 +105,22 @@ pub fn spawn(
                     let _ = respond_cover(request, &covers_dir, name);
                     return;
                 }
+                // grid/list art: a ~400px copy of the same cover, made on
+                // first request if the startup backfill hasn't got to it
+                // (see thumbs.rs). A cover that won't decode 404s here, and
+                // the webview falls back to the full-size file.
+                if let Some(name) = url.strip_prefix("/thumbs/") {
+                    let name = name.split('?').next().unwrap_or("");
+                    let thumb = safe_name(name)
+                        .then(|| crate::thumbs::ensure(&covers_dir, name).ok())
+                        .flatten();
+                    let _ = match thumb {
+                        Some(t) => respond_cover(request, &crate::thumbs::dir(&covers_dir), &t),
+                        None => request
+                            .respond(tiny_http::Response::from_string("not found").with_status_code(404)),
+                    };
+                    return;
+                }
                 let reply = handle(&app, &conn, &token, &url);
                 let (status, body) = match reply {
                     Ok(body) => (200, body),
@@ -122,19 +138,23 @@ pub fn spawn(
     });
 }
 
+/// Plain filenames only — no separators, no traversal.
+fn safe_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
+        && !name.contains("..")
+        && !name.starts_with('.')
+}
+
 fn respond_cover(
     request: tiny_http::Request,
     covers_dir: &std::path::Path,
     name: &str,
 ) -> Result<(), std::io::Error> {
     let name = name.split('?').next().unwrap_or("");
-    // plain filenames only — no separators, no traversal
-    let safe = !name.is_empty()
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
-        && !name.contains("..");
-    let bytes = safe.then(|| std::fs::read(covers_dir.join(name)).ok()).flatten();
+    let bytes = safe_name(name).then(|| std::fs::read(covers_dir.join(name)).ok()).flatten();
     match bytes {
         Some(bytes) => {
             let mime = match name.rsplit('.').next() {
