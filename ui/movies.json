@@ -1726,15 +1726,15 @@
   },
   {
     "id": 441,
-    "title": "DEADPOOL 2",
-    "year": null,
+    "title": "Deadpool 2",
+    "year": 2018,
     "format": "Blu-ray",
     "barcode": "0024543461920",
     "poster": "https://images.static-bluray.com/movies/covers/205705_front.jpg",
-    "director": null,
-    "runtime": null,
-    "genres": null,
-    "overview": null,
+    "director": "David Leitch",
+    "runtime": 120,
+    "genres": "Action, Comedy, Adventure",
+    "overview": "Wisecracking mercenary Deadpool battles the evil and powerful Cable and other bad guys to save a boy's life.",
     "notes": "",
     "last_watched": null,
     "watches": [],
@@ -4792,7 +4792,7 @@
     "id": 508,
     "title": "Paramount Home Entertainment The Naked Gun Trilogy",
     "year": null,
-    "format": "Blu-ray",
+    "format": "DVD",
     "barcode": "0032429273932",
     "poster": "http://i5.walmartimages.ca/images/Large/167/874/6000197167874.jpg",
     "director": null,
@@ -6432,6 +6432,24 @@
     "added_at": "2026-07-16T22:41:15.211Z"
   },
   {
+    "id": 517,
+    "title": "The Art Of Teaching Best Practices From A Master Educator 2010 Great Courses",
+    "year": 2016,
+    "format": "DVD",
+    "barcode": "9781598036435",
+    "poster": "https://i.ebayimg.com/images/g/bdwAAOSwnwpcfvon/s-l1200.jpg",
+    "director": null,
+    "runtime": null,
+    "genres": null,
+    "overview": null,
+    "notes": "",
+    "last_watched": null,
+    "watches": [],
+    "rounded": false,
+    "cover": "06a7addb8fac7db0.jpg",
+    "added_at": "2026-12-07T20:18:40.049Z"
+  },
+  {
     "id": 127,
     "title": "The Avengers",
     "year": 2012,
@@ -6974,6 +6992,24 @@
     "added_at": "2026-09-13T23:20:27.918Z"
   },
   {
+    "id": 516,
+    "title": "The Kids in the Hall",
+    "year": 1989,
+    "format": "DVD",
+    "barcode": null,
+    "poster": "https://images.static-bluray.com/movies/dvdcovers/148038_front.jpg",
+    "director": "Mark McKinney, Dave Foley, Bruce McCulloch, Kevin McDonald, Scott Thompson",
+    "runtime": null,
+    "genres": "Comedy",
+    "overview": "The Kids in the Hall is a Canadian sketch comedy group formed in 1984, consisting of comedians Dave Foley, Kevin McDonald, Bruce McCulloch, Mark McKinney, and Scott Thompson.",
+    "notes": "",
+    "last_watched": null,
+    "watches": [],
+    "rounded": false,
+    "cover": "ba839b25ca1589f6.jpg",
+    "added_at": "2026-12-05T19:35:54.130Z"
+  },
+  {
     "id": 480,
     "title": "The King's Speech",
     "year": 2010,
@@ -7250,7 +7286,7 @@
     "last_watched": null,
     "watches": [],
     "rounded": false,
-    "cover": "5a8cf1adeecc208d.jpeg",
+    "cover": "5a8cf1adeecc208d.jpg",
     "added_at": "2026-08-04T21:54:22.724Z"
   },
   {
@@ -8321,7 +8357,7 @@
     "last_watched": null,
     "watches": [],
     "rounded": false,
-    "cover": "aff75416cff07fa3.jpeg",
+    "cover": "aff75416cff07fa3.jpg",
     "added_at": "2026-08-04T21:54:42.796Z"
   },
   {
