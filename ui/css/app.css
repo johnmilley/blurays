@@ -25,7 +25,20 @@
 }
 .toolbar .group { display: flex; align-items: center; gap: 4px; min-width: 0; flex: none; }
 .toolbar .group.start { flex: 1 1 0; }
-.toolbar .group.end { flex: 1 1 0; justify-content: flex-end; gap: 2px; }
+/* start and end split the spare width evenly (keeping the middle group
+   centred) but neither shrinks past its own content: the end group's
+   buttons never get squished, and the start group keeps room for the
+   sidebar button plus the search box at its minimum. Below that the
+   extras drop out as the window narrows. */
+.toolbar .group.start { min-width: calc(var(--tap) + 130px); }
+.toolbar .group.end { flex: 1 1 0; min-width: max-content; justify-content: flex-end; gap: 2px; }
+.toolbar button, .toolbar .seg, .toolbar .select-wrap { flex: none; }
+@media (max-width: 1120px) { .count { display: none; } }
+@media (max-width: 980px) { #grid-size { display: none; } }
+@media (max-width: 880px) {
+  #btn-add span { display: none; }
+  #btn-add { padding: 0 0.4rem; }
+}
 .toolbar .sep { width: 1px; height: 22px; background: var(--border); margin: 0 0.3rem; flex: none; }
 .toolbar select { padding: 0.3rem 1.6rem 0.3rem 0.55rem; background: transparent; border-radius: 6px; }
 .toolbar select:hover { background: var(--surface-2); }
@@ -46,6 +59,8 @@
   color: var(--muted);
   pointer-events: none;
 }
+/* the dropdown is wider than the toolbar's box — names and titles need room */
+.search-box .suggest { width: max(100%, 380px); font-size: 0.875rem; }
 .search-box input {
   width: 100%;
   padding-left: 28px;
@@ -547,6 +562,22 @@ button.section-head:hover { background: var(--surface-2); }
 .grip[data-dir="SouthEast"] { bottom: 0; right: 0; width: 10px; height: 10px; cursor: nwse-resize; }
 .grip[data-dir="SouthWest"] { bottom: 0; left: 0; width: 10px; height: 10px; cursor: nesw-resize; }
 body.maximized .grip { display: none; }
+
+/* No native decorations means no native border or shadow either, and a
+   dark window over a dark browser just melts into it. A 1px frame drawn
+   over everything (pointer-events off, so the grips under it still work)
+   gives the window an edge — muted when it's in the background, the
+   accent when it's the focused window. Not when maximized. */
+body.tauri::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  border: 1px solid var(--muted);
+  pointer-events: none;
+  z-index: 250;
+}
+body.tauri.focused::after { border-color: var(--accent); }
+body.tauri.maximized::after { display: none; }
 
 /* ------------------------------------------------------------ narrow */
 

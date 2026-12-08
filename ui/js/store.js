@@ -4,7 +4,7 @@
 // the "phone / web view" menu section and src-tauri/src/publish.rs). Both
 // sides expose the same movie shape:
 //   { id, title, year, format, barcode, poster, director, runtime,
-//     genres, overview, notes, last_watched, watches, rounded,
+//     genres, overview, cast, writer, composer, cinematographer, studio, notes, last_watched, watches, rounded,
 //     cover, added_at }
 // `watches` is the whole story on watching: an array of
 // { date: "YYYY-MM-DD" | null, note: string | null }. A movie is watched
@@ -210,6 +210,11 @@ export async function importJson(text) {
       runtime: raw.runtime ?? null,
       genres: raw.genres ?? null,
       overview: raw.overview ?? null,
+      cast: raw.cast ?? null,
+      writer: raw.writer ?? null,
+      composer: raw.composer ?? null,
+      cinematographer: raw.cinematographer ?? null,
+      studio: raw.studio ?? null,
       notes: raw.notes || "",
       // handles every historical shape, including a bare `watched` flag
       watches: normalizeWatches(raw),

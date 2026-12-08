@@ -450,14 +450,41 @@ function stepCell(container, cell, step) {
 
 /** The collection as CSV text (RFC 4180 quoting) — same columns as the
  * view, so what you see is what you get. */
+/** The exported file is the whole record, not just what fits on screen:
+ * the sheet's columns, with its one-cell "watched" summary split into
+ * proper columns (count, last date, the full history with each watch's
+ * note) so a spreadsheet can sort and sum them, plus cast & crew and the
+ * overview, which are too wide for the sheet view. */
+const EXPORT_COLUMNS = [
+  ...CSV_COLUMNS.filter((c) => c.key !== "watches" && c.key !== "notes"),
+  { label: "cast", get: (m) => m.cast ?? "" },
+  { label: "writer", get: (m) => m.writer ?? "" },
+  { label: "music", get: (m) => m.composer ?? "" },
+  { label: "cinematography", get: (m) => m.cinematographer ?? "" },
+  { label: "studio", get: (m) => m.studio ?? "" },
+  { label: "times watched", get: (m) => m.watches?.length || 0 },
+  { label: "last watched", get: (m) => lastWatched(m) ?? "" },
+  {
+    // newest first; "date unknown" marks the seen-it-sometime entries
+    label: "watch history",
+    get: (m) =>
+      (m.watches ?? [])
+        .map((w) => [w.date ?? "date unknown", w.note].filter(Boolean).join(" — "))
+        .join("; "),
+  },
+  { label: "notes", get: (m) => m.notes ?? "" },
+  { label: "overview", get: (m) => m.overview ?? "" },
+  { label: "added", get: (m) => m.added_at?.slice(0, 10) ?? "" },
+];
+
 export function toCsv(movies) {
   const quote = (v) => {
     const s = v == null ? "" : String(v);
-    return /[",\n]/.test(s) ? `"${s.replaceAll('"', '""')}"` : s;
+    return /[",\r\n]/.test(s) ? `"${s.replaceAll('"', '""')}"` : s;
   };
-  const lines = [CSV_COLUMNS.map((c) => c.label).join(",")];
+  const lines = [EXPORT_COLUMNS.map((c) => c.label).join(",")];
   for (const m of movies) {
-    lines.push(CSV_COLUMNS.map((c) => quote(cellText(m, c))).join(","));
+    lines.push(EXPORT_COLUMNS.map((c) => quote(c.get ? c.get(m) : m[c.key])).join(","));
   }
   return lines.join("\n");
 }

@@ -41,8 +41,16 @@ ui/                  vanilla HTML/CSS/JS — no build step, no framework
     search.js        web page controller
     store.js         STORAGE ADAPTER — the key seam (see below)
     match.js         forgiving search (case/accents/punctuation-blind, all
-                     words must match, digit runs match barcodes zero-
-                     insensitively) — used by both pages
+                     words must match across title, year, director, cast,
+                     writer, composer, cinematographer, genres, notes,
+                     studio, format — deliberately NOT barcode) — used by
+                     both pages
+    links.js         outbound lookups (wikipedia / imdb / web search, title
+                     + year prefilled — no stored ids) — both pages
+    suggest.js       search-as-you-type for both pages' search box: titles,
+                     people (one entry per person across every credit),
+                     studios, genres, with counts; a clear ✕; recent
+                     searches (localStorage, each removable) on focus
     views.js         pure rendering (grid cards, list rows, csv sheet) —
                      every view delegates its events from one listener set
                      on the container, keyed by data-id, and grid/list
@@ -124,7 +132,17 @@ Tauri throughout (app.html never runs anywhere else).
 
 **Movie shape** (both runtimes): `{ id, title, year, format ("4K" |
 "Blu-ray" | "DVD"), barcode, poster, director, runtime, genres, overview,
-notes, last_watched, watches, rounded, added_at }`. IDs are SQLite
+cast, writer, composer, cinematographer, studio, notes, last_watched,
+watches, rounded, added_at }`. `studio` is TMDB's production companies
+(first 3; TV adds networks) — so "disney" or "paramount" find things; TMDB
+has no disc label (Criterion, Arrow…), so that's typed in by hand. The
+four crew fields are comma-separated name lists
+from TMDB credits (`tmdbDetails` in lookup.js: top 8 billed cast, writing
+credits, composer, director of photography; all co-directors go in
+`director`) — filled when a TMDB title is picked in the edit dialog and by
+"fill in missing", which treats a missing `cast` or `studio` as needing
+details. The
+SQLite column is `"cast"`, always quoted (SQL keyword). IDs are SQLite
 rowids; movies.json carries them through as opaque numbers. The three
 formats are a closed set (`FORMATS` in main.js — sidebar filter, edit
 dialog, and both format guessers agree on them); anything else on an old
@@ -152,6 +170,10 @@ viewing with an editable note and a ✕. `rounded` clips the art to the blu-ray-
 silhouette — rounded top corners, much slighter at the bottom (kills the
 stray white corners baked into some scanned box art) — toggled per movie
 from the context menu, applied in every view including movie night.
+The rounding rule (`img.rounded-top` in base.css) is `!important` on
+purpose: each view's own art rule (`.card-poster img`, `#night-poster img`,
+search.css's `.thumb img`…) sets a small radius from a later stylesheet
+and silently beat it after the redesign.
 `cover` is the filename of a locally cached copy of `poster` (see cover
 caching below); `poster` stays the remote source-of-truth URL.
 
@@ -261,8 +283,9 @@ network could still serve.
   if it breaks, check the response shape first. (Their full release pages
   are not fetchable without browser-ish headers; quicksearch is the only
   reliable endpoint.)
-- **TMDB** — posters + details (year, director, runtime, genres, overview),
-  desktop-only. Needs an API key (⋯ menu, stored in settings, never
+- **TMDB** — posters + details (year, director, runtime, genres, overview,
+  cast & crew via `append_to_response=credits` / `aggregate_credits` for
+  TV), desktop-only. Needs an API key (⋯ menu, stored in settings, never
   committed). Key is validated against `/configuration` on save.
   `/search/multi` is paged (20 per page, "more results" pulls the next);
   `/{movie,tv}/{id}/images` is the deep well — every poster on file for one
@@ -284,7 +307,8 @@ that mangles real UPCs (this was a shipped bug).
 ```sh
 # desktop (needs Rust + Tauri Linux deps: webkit2gtk-4.1, etc.)
 cd src-tauri && cargo tauri dev     # or: cargo run
-# there is intentionally no npm/vite step; frontendDist points at ../ui
+# there is intentionally no npm/vite step; build.rs copies ../ui into
+# src-tauri/gen/frontend (frontendDist) minus covers/ and movies.json
 
 # build an installable package (Fedora: rpm; also builds deb)
 cd src-tauri && cargo tauri build
@@ -298,7 +322,12 @@ python3 -m http.server -d ui 8080
 
 The frontend is bundled into the desktop binary at build time — a `ui/`
 edit needs `cargo tauri build` + reinstall to reach an already-installed
-desktop app, not just a page reload.
+desktop app, not just a page reload. What gets bundled is `src-tauri/gen/frontend`,
+which `build.rs` restages from `ui/` on every build, leaving out the web-only
+`ui/covers/` and `ui/movies.json` (`WEB_ONLY`). Embedding those once made the
+binary 280 MB and the rpm step take 10+ minutes; without them it's ~18 MB and
+the whole package build is ~30s. Anything else web-only that gets big goes
+in `WEB_ONLY` too.
 
 ## Conventions
 
@@ -339,9 +368,11 @@ desktop app, not just a page reload.
 - Every view has a context menu — right-click (views.js `delegate` also
   translates a long press into the same `onContext`). Items: details,
   edit…, find a better cover… / identify…, log a watch today, watch
-  history…, round/square the art's corners, open imdb (title+year search
+  history…, mark as seen (no date) / mark as not seen (see below), round/
+  square the art's corners, open wikipedia / open imdb / search the web (title+year search
   URL — we don't store IMDb IDs, opened via `xdg-open` / `open_url`),
-  delete…. The web page links to the same IMDb search from its sheet.
+  delete…. The details pane has the same three as buttons, and the web
+  page's sheet has them as pills (`links.js`).
 - **Rendering cost is the thing to watch.** At ~400 titles every filter
   keystroke used to rebuild the whole view, so: views delegate events from
   one listener set per container instead of 3+ per card (`delegate` in
@@ -361,9 +392,12 @@ desktop app, not just a page reload.
 - The csv view is the whole record as a spreadsheet: click a cell to edit
   it in place (one live editor at a time — 400 rows of form controls is
   not a thing to build), Enter commits and steps down the column, Tab
-  steps across, Escape backs out. `CSV_COLUMNS` in views.js is the single
-  definition of the columns, shared by the view and by `toCsv` (⋯ →
-  export as csv), so the file matches what's on screen.
+  steps across, Escape backs out. `CSV_COLUMNS` in views.js defines the
+  sheet's columns; `toCsv` (⋯ → export as csv) exports `EXPORT_COLUMNS`,
+  which is those plus the rest of the record — cast & crew, overview,
+  added, and the watch summary split into times watched / last watched /
+  watch history (each watch as "date — note", newest first) so a
+  spreadsheet can sort and sum them.
 - All asset/URL paths relative (`./…`) so GitHub Pages hosting of `ui/`
   works from a subpath.
 - Bump the `CACHE` name in `sw.js` when shipping changes to the web page's
@@ -375,16 +409,47 @@ desktop app, not just a page reload.
   movie night picker (honours the format/genre/decade filters, with an
   "include films you've already seen" toggle), the seen/unseen filters,
   "recently watched" sort and the stats drawer, and is shown read-only on
-  the phone. No watched dot, checkbox, or one-click toggle anywhere —
-  logging a watch is a deliberate act with a date attached to it.
+  the phone. No watched dot or checkbox. The one quick path is `w` /
+  "mark as seen (no date)" (`toggleSeen` in main.js), for working through
+  a shelf of things seen at some point: it adds a single undated watch to
+  an unseen movie, and pressing it again removes that — but it never
+  touches a movie with real (dated or noted) history. Dated watches are
+  still a deliberate act: "log a watch today", movie night, the edit
+  dialog.
+- No native `<select>` inside a `.menu`: WebKitGTK opens the select's popup
+  as a separate window, which blurs ours, and `hideMenus` (on window blur)
+  closed the menu mid-pick. The theme picker is an inline list of buttons
+  (`#theme-list`) that stays open while you click through themes.
+- The window has no native decorations, so `body.tauri::after` draws a
+  1px frame (muted; the accent while the window has focus; hidden when
+  maximized) — without it a dark window over a dark browser had no edge.
+- The toolbar fits down to the 760px minimum window width: the start and
+  end groups won't shrink past their content (the search box gives way
+  first), and below 1120 / 980 / 880px the count, the cover-size slider
+  and the add button's label drop out.
 - The ⋯ menu is a pdf-tools dropdown (`.menu`, `data-cmd` buttons →
   `COMMANDS` in main.js) naming actions by what they do ("publish
   collection now", "save a backup…", "fill in missing covers & details");
   "…" items open a drawer section. Setup screens keep their instructions
   generic enough for someone else to follow and hide every multi-step
   guide behind a `<details>` (`.menu-help`).
+- Search suggestions (`attachSuggest` in suggest.js, on both pages): ↑/↓
+  walk the list, Enter/Tab pick (a title jumps straight to that movie /
+  opens its sheet; a person, studio or genre fills the box, so the
+  results become everything with them), the first Esc closes the list
+  and the next clears. Its keydown listener is registered before the
+  page's own and pre-empts it only while the list is open. Code that sets
+  the search box's value from outside must call `searchUi.sync()` (keeps
+  the ✕ in step). Titles are capped so up to 3 people/studios/genres
+  always get rows. On the phone, picking drops the keyboard, touching the
+  results drops it too, and a new query scrolls to the top.
 - Keyboard: `/` or ctrl+f search (Enter selects the first hit, Esc
-  clears), ←/→ step the selection, e/Enter edit, c find cover, n add,
+  clears), ←/→ step the selection, ↑/↓ step a row in covers view
+  (`stepRow`: reads the cards' real positions — the column count changes
+  with the window, the slider, the details pane opening and genre
+  groups' short rows, so it is never stored) or one item in list/sheet,
+  i wikipedia, e/Enter edit, c find cover, w mark
+  seen (no date) / unseen, n add,
   1/2/3 or g views, F4 sidebar, m movie night, ctrl+Enter saves the edit
   drawer, ? lists them all (`#dlg-keys` — keep it in step).
 - A modal `<dialog>` renders in the top layer, so anything positioned

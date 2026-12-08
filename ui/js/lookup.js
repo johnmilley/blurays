@@ -11,7 +11,8 @@
 //                images are both CORS-open, so this works identically on
 //                desktop and phone.
 //   TMDB       — theatrical posters + movie details (year, director,
-//                runtime, genres, overview). Needs the user's API key.
+//                runtime, genres, overview, cast, writer, composer,
+//                cinematographer, studio). Needs the user's API key.
 //                /search gives one poster per title; /images gives *every*
 //                poster on file for one title (often 100+, all languages
 //                and editions) — that's the deep well when the handful of
@@ -334,34 +335,85 @@ export async function tmdbPosters(tmdbId, mediaType = "movie") {
     }));
 }
 
+/** Names from a TMDB crew list whose job is one of `jobs`, deduped, in
+ * credit order, capped — a comma-separated string or null. */
+function crewNames(crew, jobs, cap = 4) {
+  const names = [];
+  for (const c of crew || []) {
+    if (jobs.includes(c.job) && !names.includes(c.name)) names.push(c.name);
+  }
+  return names.slice(0, cap).join(", ") || null;
+}
+
+/** Top-billed cast, in billing order. Eight is enough to search on
+ * ("that one with …") without dragging in every extra. */
+const CAST_CAP = 8;
+const castNames = (cast) =>
+  (cast || [])
+    .slice()
+    .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
+    .slice(0, CAST_CAP)
+    .map((c) => c.name)
+    .join(", ") || null;
+
+/** Studios / production companies (TMDB's billing order — the lead studio
+ * first). Three covers the Disney/Paramount/Warner names people search
+ * for without listing every co-financier. Not the disc label (Criterion,
+ * Arrow…) — TMDB doesn't know that; it gets typed in by hand. */
+const companies = (list) => {
+  const names = [];
+  for (const c of list || []) if (c.name && !names.includes(c.name)) names.push(c.name);
+  return names.slice(0, 3).join(", ") || null;
+};
+
+const WRITER_JOBS = ["Screenplay", "Writer", "Story", "Novel", "Author", "Characters", "Teleplay"];
+const COMPOSER_JOBS = ["Original Music Composer", "Music", "Composer"];
+const DP_JOBS = ["Director of Photography", "Cinematography"];
+
 /** Full details for one TMDB movie or TV show: director (or, for TV,
- * creator), runtime, genres, overview. Best effort — returns {} on any
+ * creator), runtime, genres, overview, plus cast and the key crew —
+ * writer, composer, cinematographer. Best effort — returns {} on any
  * failure. */
 export async function tmdbDetails(tmdbId, mediaType = "movie") {
   const key = await tmdbKey();
   if (!key || !tmdbId) return {};
   try {
     if (mediaType === "tv") {
-      const res = await fetch(`${TMDB_URL}/tv/${tmdbId}?api_key=${key}`);
+      const res = await fetch(`${TMDB_URL}/tv/${tmdbId}?api_key=${key}&append_to_response=aggregate_credits`);
       if (!res.ok) return {};
       const d = await res.json();
+      const credits = d.aggregate_credits ?? {};
+      // aggregate credits list jobs per person: flatten to { name, job }
+      const crew = (credits.crew || []).flatMap((c) => (c.jobs || []).map((j) => ({ name: c.name, job: j.job })));
       return {
         director: (d.created_by || []).map((c) => c.name).join(", ") || null,
         runtime: d.episode_run_time?.[0] || null,
         genres: (d.genres || []).map((g) => g.name).join(", ") || null,
         overview: d.overview || null,
         year: d.first_air_date ? Number(d.first_air_date.slice(0, 4)) : null,
+        cast: castNames(credits.cast),
+        writer: null, // a series has dozens — the creator is already in director
+        composer: crewNames(crew, COMPOSER_JOBS, 2),
+        cinematographer: null,
+        studio: companies([...(d.networks || []), ...(d.production_companies || [])]),
       };
     }
     const res = await fetch(`${TMDB_URL}/movie/${tmdbId}?api_key=${key}&append_to_response=credits`);
     if (!res.ok) return {};
     const d = await res.json();
+    const crew = d.credits?.crew || [];
     return {
-      director: (d.credits?.crew || []).find((c) => c.job === "Director")?.name ?? null,
+      // co-directors (the Coens, the Wachowskis…) all get credit
+      director: crewNames(crew, ["Director"], 3),
       runtime: d.runtime || null,
       genres: (d.genres || []).map((g) => g.name).join(", ") || null,
       overview: d.overview || null,
       year: d.release_date ? Number(d.release_date.slice(0, 4)) : null,
+      cast: castNames(d.credits?.cast),
+      writer: crewNames(crew, WRITER_JOBS),
+      composer: crewNames(crew, COMPOSER_JOBS, 2),
+      cinematographer: crewNames(crew, DP_JOBS, 2),
+      studio: companies(d.production_companies),
     };
   } catch {
     return {};

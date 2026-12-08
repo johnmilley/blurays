@@ -64,6 +64,19 @@ pub struct Movie {
     pub genres: Option<String>,
     #[serde(default)]
     pub overview: Option<String>,
+    /// Top-billed cast, comma-separated, billing order.
+    #[serde(default)]
+    pub cast: Option<String>,
+    /// Credited writers (screenplay/story/novel…), comma-separated.
+    #[serde(default)]
+    pub writer: Option<String>,
+    #[serde(default)]
+    pub composer: Option<String>,
+    #[serde(default)]
+    pub cinematographer: Option<String>,
+    /// Production companies / studios (Disney, Paramount…), comma-separated.
+    #[serde(default)]
+    pub studio: Option<String>,
     #[serde(default)]
     pub notes: String,
     /// Derived, never stored as its own truth: the date of the most recent
@@ -141,6 +154,12 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         ("watches", "ALTER TABLE movies ADD COLUMN watches TEXT NOT NULL DEFAULT '[]'"),
         ("rounded", "ALTER TABLE movies ADD COLUMN rounded INTEGER NOT NULL DEFAULT 0"),
         ("cover", "ALTER TABLE movies ADD COLUMN cover TEXT"),
+        // "cast" is an SQL keyword — always quoted
+        ("cast", "ALTER TABLE movies ADD COLUMN \"cast\" TEXT"),
+        ("writer", "ALTER TABLE movies ADD COLUMN writer TEXT"),
+        ("composer", "ALTER TABLE movies ADD COLUMN composer TEXT"),
+        ("cinematographer", "ALTER TABLE movies ADD COLUMN cinematographer TEXT"),
+        ("studio", "ALTER TABLE movies ADD COLUMN studio TEXT"),
     ] {
         if !existing.iter().any(|c| c == name) {
             conn.execute(ddl, [])?;
@@ -209,12 +228,18 @@ pub(crate) fn from_row(row: &Row) -> rusqlite::Result<Movie> {
         rounded: row.get::<_, i64>(13)? != 0,
         cover: row.get(14)?,
         added_at: row.get(15)?,
+        cast: row.get(16)?,
+        writer: row.get(17)?,
+        composer: row.get(18)?,
+        cinematographer: row.get(19)?,
+        studio: row.get(20)?,
     })
 }
 
 /// Column list every `from_row` caller must select, in order.
 pub(crate) const COLUMNS: &str = "id, title, year, format, barcode, poster, director, runtime,
-     genres, overview, notes, last_watched, watches, rounded, cover, added_at";
+     genres, overview, notes, last_watched, watches, rounded, cover, added_at,
+     \"cast\", writer, composer, cinematographer, studio";
 
 pub fn list(conn: &Connection) -> rusqlite::Result<Vec<Movie>> {
     conn.prepare(&format!(
@@ -229,9 +254,10 @@ pub fn add(conn: &Connection, mut movie: Movie) -> rusqlite::Result<Movie> {
     conn.execute(
         "INSERT INTO movies (title, year, format, barcode, poster, director,
                              runtime, genres, overview, notes,
-                             last_watched, watches, rounded, cover, added_at)
+                             last_watched, watches, rounded, cover, added_at,
+                             \"cast\", writer, composer, cinematographer, studio)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                 ?15)",
+                 ?15, ?16, ?17, ?18, ?19, ?20)",
         params![
             movie.title,
             movie.year,
@@ -248,6 +274,11 @@ pub fn add(conn: &Connection, mut movie: Movie) -> rusqlite::Result<Movie> {
             movie.rounded as i64,
             movie.cover,
             movie.added_at,
+            movie.cast,
+            movie.writer,
+            movie.composer,
+            movie.cinematographer,
+            movie.studio,
         ],
     )?;
     movie.id = Some(conn.last_insert_rowid());
@@ -260,8 +291,10 @@ pub fn update(conn: &Connection, movie: &Movie) -> rusqlite::Result<()> {
                            poster = ?5, director = ?6, runtime = ?7,
                            genres = ?8, overview = ?9, notes = ?10,
                            last_watched = ?11, watches = ?12,
-                           rounded = ?13, cover = ?14
-         WHERE id = ?15",
+                           rounded = ?13, cover = ?14, \"cast\" = ?15,
+                           writer = ?16, composer = ?17, cinematographer = ?18,
+                           studio = ?19
+         WHERE id = ?20",
         params![
             movie.title,
             movie.year,
@@ -277,6 +310,11 @@ pub fn update(conn: &Connection, movie: &Movie) -> rusqlite::Result<()> {
             watches_json(&movie.watches),
             movie.rounded as i64,
             movie.cover,
+            movie.cast,
+            movie.writer,
+            movie.composer,
+            movie.cinematographer,
+            movie.studio,
             movie.id,
         ],
     )?;

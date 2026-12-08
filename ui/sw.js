@@ -4,7 +4,7 @@
 // point is showing what's actually on the shelf right now — the cached
 // copy is only a fallback for when you're offline.
 
-const CACHE = "shelf-v14";
+const CACHE = "shelf-v17";
 // The search page only — app.html and its scripts are the desktop app and
 // never run in a browser.
 const SHELL = [
@@ -16,6 +16,8 @@ const SHELL = [
   "./js/theme.js",
   "./js/store.js",
   "./js/match.js",
+  "./js/suggest.js",
+  "./js/links.js",
   "./js/search.js",
   "./icons/icon.svg",
   "./icons/icon-192.png",

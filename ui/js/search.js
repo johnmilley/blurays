@@ -6,6 +6,8 @@
 // or setup lives here.
 import { listMovies, coverSources, isWatched, lastWatched } from "./store.js";
 import { matcher } from "./match.js";
+import { attachSuggest } from "./suggest.js";
+import { imdbUrl, wikipediaUrl, webUrl } from "./links.js";
 
 const $ = (sel) => document.querySelector(sel);
 const MAX_ROWS = 80; // past this, keep typing
@@ -13,6 +15,10 @@ const RECENT = 24;
 
 let movies = [];
 let format = "all";
+let searchUi = null;
+let lastQuery = "";
+// a phone: picking a suggestion drops the keyboard so the results show
+const touch = matchMedia("(pointer: coarse)").matches;
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -53,7 +59,10 @@ function row(movie) {
   side.append(el("span", `badge f${movie.format}`, movie.format));
   if (isWatched(movie)) side.append(el("span", "seen", "seen"));
   li.append(thumb, text, side);
-  const open = () => showSheet(movie);
+  const open = () => {
+    searchUi?.remember($("#q").value); // a search that found something is worth keeping
+    showSheet(movie);
+  };
   li.addEventListener("click", open);
   li.addEventListener("keydown", (e) => e.key === "Enter" && open());
   return li;
@@ -96,6 +105,10 @@ function render() {
     }
   }
 
+  // a new search starts at the top of its results
+  if (q !== lastQuery) window.scrollTo(0, 0);
+  lastQuery = q;
+
   const frag = document.createDocumentFragment();
   for (const m of list.slice(0, MAX_ROWS)) frag.append(row(m));
   results.replaceChildren(frag);
@@ -137,17 +150,28 @@ function showSheet(movie) {
   }
   const facts = el("dl", "s-facts");
   const fact = (k, v) => v && facts.append(el("dt", null, k), el("dd", null, String(v)));
+  fact("cast", movie.cast);
+  fact("writer", movie.writer);
+  fact("studio", movie.studio);
   fact("genres", movie.genres);
   fact("barcode", movie.barcode);
   fact("added", movie.added_at?.slice(0, 10));
   if (facts.childElementCount) frag.append(facts);
 
-  const q = `${movie.title}${movie.year ? ` ${movie.year}` : ""}`;
-  const imdb = el("a", "s-link", "look it up on imdb ↗");
-  imdb.href = `https://www.imdb.com/find/?q=${encodeURIComponent(q)}&s=tt`;
-  imdb.target = "_blank";
-  imdb.rel = "noopener";
-  frag.append(imdb);
+  // look it up elsewhere — big tappable pills, wikipedia first
+  const links = el("div", "s-links");
+  for (const [label, url] of [
+    ["wikipedia ↗", wikipediaUrl(movie)],
+    ["imdb ↗", imdbUrl(movie)],
+    ["web ↗", webUrl(movie)],
+  ]) {
+    const a = el("a", "s-link", label);
+    a.href = url;
+    a.target = "_blank";
+    a.rel = "noopener";
+    links.append(a);
+  }
+  frag.append(links);
 
   body.replaceChildren(frag);
   const sheet = $("#sheet");
@@ -156,6 +180,27 @@ function showSheet(movie) {
 }
 
 function init() {
+  const q = $("#q");
+  // before the keydown handler below — the suggestion list gets first go
+  // at arrows/Enter/Escape while it's open
+  searchUi = attachSuggest(q, {
+    getMovies: () => movies,
+    recentKey: "shelf.web.recentSearches",
+    onChange: () => {
+      render();
+      if (touch && q.value) q.blur();
+    },
+    onPickMovie: (m) => {
+      q.blur();
+      showSheet(m);
+    },
+  });
+  // touching the results while typing drops the keyboard, so the whole
+  // screen is list again
+  $("#main").addEventListener("touchstart", () => document.activeElement === q && q.blur(), {
+    passive: true,
+  });
+
   let timer = 0;
   $("#q").addEventListener("input", () => {
     clearTimeout(timer);

@@ -3,9 +3,11 @@
 // Forgiving on purpose — this answers "do I have this?" from a phone in a
 // store aisle as often as it filters the desktop grid: case, accents and
 // punctuation don't matter ("spiderman" finds "Spider-Man", "amelie" finds
-// "Amélie", "fast furious" finds "Fast & Furious"), every word has to
-// appear somewhere in the record, and a run of digits also matches the
-// barcode with leading zeros ignored (UPC-A vs EAN-13, see CLAUDE.md).
+// "Amélie", "fast furious" finds "Fast & Furious"), and every word has to
+// appear somewhere in the record: title, year, people (director, cast,
+// writer, composer, cinematographer), studio, genres, notes, format. Barcodes are
+// deliberately not searched — a year or a number in a title kept matching
+// random UPC digits.
 
 /** Lowercase, strip accents, "&" → "and", punctuation → spaces. */
 export function fold(text) {
@@ -18,8 +20,6 @@ export function fold(text) {
     .trim();
 }
 
-const stripZeros = (s) => String(s ?? "").replace(/\D/g, "").replace(/^0+/, "");
-
 // folded search text per movie object; movies are replaced wholesale on
 // reload, so a WeakMap keyed on the object never serves a stale entry
 const hayCache = new WeakMap();
@@ -29,14 +29,25 @@ function hay(movie) {
   if (!h) {
     const title = fold(movie.title);
     const all = fold(
-      [movie.title, movie.director, movie.genres, movie.notes, movie.year, movie.format].join(" "),
+      [
+        movie.title,
+        movie.year,
+        movie.director,
+        movie.cast,
+        movie.writer,
+        movie.composer,
+        movie.cinematographer,
+        movie.studio,
+        movie.genres,
+        movie.notes,
+        movie.format,
+      ].join(" "),
     );
     h = {
       title,
       titleTight: title.replace(/ /g, ""),
       all,
       allTight: all.replace(/ /g, ""),
-      barcode: stripZeros(movie.barcode),
     };
     hayCache.set(movie, h);
   }
@@ -50,11 +61,9 @@ export function matcher(query) {
   if (!q) return () => 1;
   const words = q.split(" ");
   const tight = q.replace(/ /g, "");
-  const digits = /^[\d\s-]{6,}$/.test(String(query).trim()) ? stripZeros(query) : "";
 
   return (movie) => {
     const h = hay(movie);
-    if (digits && h.barcode && h.barcode.includes(digits)) return 5;
     if (h.title === q || h.titleTight === tight) return 4;
     if (h.title.startsWith(q) || h.titleTight.startsWith(tight)) return 3;
     const inTitle = words.every((w) => h.title.includes(w) || h.titleTight.includes(w));

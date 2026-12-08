@@ -27,7 +27,7 @@
           </button>
           <label class="search-box">
             <svg class="ico" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6" /><path d="M20 20l-4.5-4.5" /></svg>
-            <input id="search" type="search" placeholder="search title, director, barcode…" autocomplete="off" spellcheck="false" />
+            <input id="search" type="search" placeholder="search title, cast, crew, studio, year…" autocomplete="off" spellcheck="false" />
           </label>
           <span id="count" class="count" data-tauri-drag-region></span>
         </div>
@@ -134,7 +134,11 @@
       <button data-cmd="restore">restore from a backup…</button>
       <button data-cmd="csv">export as csv…</button>
       <hr />
-      <label class="menu-select">theme <span class="select-wrap"><select id="theme-select" aria-label="theme"></select></span></label>
+      <!-- themes are plain buttons, not a <select>: WebKitGTK opens a native
+           select popup as its own window, which blurs this one and closed
+           the menu before a theme could be picked -->
+      <button id="theme-toggle" aria-expanded="false">theme <span class="muted"><span id="theme-name"></span> ›</span></button>
+      <div id="theme-list" class="menu-sub" role="group" aria-label="theme" hidden></div>
       <button data-cmd="shortcuts">keyboard shortcuts <kbd>?</kbd></button>
       <div id="about-line" class="menu-about muted small"></div>
     </div>
@@ -179,7 +183,7 @@
                 <div class="art-step" id="step-title">
                   <span class="step-label">
                     <span class="step-num">1</span> pick the title
-                    <span class="muted">— sets title, year, director, runtime, genres, overview</span>
+                    <span class="muted">— sets title, year, director, runtime, genres, overview, cast &amp; crew</span>
                   </span>
                   <div class="art-group" id="group-tmdb" hidden>
                     <span class="sub-label">
@@ -286,6 +290,38 @@
                 <label class="field grow">
                   <span>overview</span>
                   <textarea name="overview" rows="3"></textarea>
+                </label>
+              </div>
+
+              <div class="field-row full">
+                <label class="field grow">
+                  <span>cast</span>
+                  <input name="cast" autocomplete="off" />
+                </label>
+              </div>
+
+              <div class="field-row full">
+                <label class="field grow">
+                  <span>writer</span>
+                  <input name="writer" autocomplete="off" />
+                </label>
+              </div>
+
+              <div class="field-row full">
+                <label class="field grow">
+                  <span>music</span>
+                  <input name="composer" autocomplete="off" />
+                </label>
+                <label class="field grow">
+                  <span>cinematography</span>
+                  <input name="cinematographer" autocomplete="off" />
+                </label>
+              </div>
+
+              <div class="field-row full">
+                <label class="field grow">
+                  <span>studio</span>
+                  <input name="studio" autocomplete="off" placeholder="production companies — add the disc label (criterion, arrow…) by hand" />
                 </label>
               </div>
 
@@ -471,8 +507,11 @@
         <tr><td><kbd>/</kbd> <kbd>ctrl f</kbd></td><td>search</td></tr>
         <tr><td><kbd>esc</kbd></td><td>clear the search, close the details pane</td></tr>
         <tr><td><kbd>←</kbd> <kbd>→</kbd></td><td>previous / next movie</td></tr>
+        <tr><td><kbd>↑</kbd> <kbd>↓</kbd></td><td>the movie above / below (a row up or down in covers)</td></tr>
         <tr><td><kbd>e</kbd> <kbd>↵</kbd></td><td>edit the selected movie (or double-click it)</td></tr>
         <tr><td><kbd>c</kbd></td><td>find a better cover for the selected movie</td></tr>
+        <tr><td><kbd>i</kbd></td><td>look the selected movie up on wikipedia</td></tr>
+        <tr><td><kbd>w</kbd></td><td>mark the selected movie seen (no date) / not seen</td></tr>
         <tr><td><kbd>n</kbd></td><td>add a movie</td></tr>
         <tr><td><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd>, <kbd>g</kbd></td><td>covers / list / sheet, or cycle them</td></tr>
         <tr><td><kbd>f4</kbd></td><td>filters sidebar</td></tr>

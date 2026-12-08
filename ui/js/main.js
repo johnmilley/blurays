@@ -17,6 +17,8 @@ import {
 import { renderGrid, renderList, renderCsv, toCsv, posterEl, markSelected } from "./views.js";
 import { attachCalendar, parseDate, todayIso } from "./datefield.js";
 import { matcher } from "./match.js";
+import { attachSuggest } from "./suggest.js";
+import { imdbUrl, wikipediaUrl, webUrl } from "./links.js";
 
 const $ = (sel) => document.querySelector(sel);
 const Theme = window.Theme;
@@ -416,6 +418,30 @@ async function logWatchToday(movie) {
   render();
 }
 
+/** A watch with no date and no note — "seen it, don't know when". */
+const onlyUndated = (movie) =>
+  movie.watches?.length === 1 && !movie.watches[0].date && !movie.watches[0].note;
+
+/** The quick way through a shelf of things you've seen at some point:
+ * `w` (or the context menu) marks an unseen movie seen without inventing a
+ * date, and pressing it again takes that back. A movie with real dated
+ * history is left alone — removing those is the edit dialog's job. */
+async function toggleSeen(movie) {
+  if (!movie.watches?.length) {
+    addWatch(movie, null, null);
+    toast(`marked “${movie.title}” as seen — w again to undo`);
+  } else if (onlyUndated(movie)) {
+    movie.watches = [];
+    movie.last_watched = null;
+    toast(`marked “${movie.title}” as not seen`);
+  } else {
+    toast("already has a watch history — edit it from watch history…");
+    return;
+  }
+  await store.updateMovie(movie);
+  render();
+}
+
 // ------------------------------------------------------------ details pane
 
 function currentContainer() {
@@ -444,9 +470,31 @@ function stepSelection(delta) {
   if (next >= 0 && next < visible.length) selectMovie(visible[next], { scroll: true });
 }
 
-function imdbUrl(movie) {
-  const q = `${movie.title}${movie.year ? ` ${movie.year}` : ""}`;
-  return `https://www.imdb.com/find/?q=${encodeURIComponent(q)}&s=tt`;
+/** ↑/↓ in the grid: to the card in the next/previous row that sits most
+ * nearly above/below the selected one. Rows are read off the actual
+ * layout, not a stored column count, so this follows the window width,
+ * the cover-size slider and the genre grouping's short rows without
+ * having to be told about any of them. */
+function stepRow(dir) {
+  const grid = $("#grid");
+  const i = visible.findIndex((m) => m.id === selectedId);
+  const card = (j) => grid.querySelector(`.card[data-id="${visible[j].id}"]`);
+  const cur = i >= 0 && card(i)?.getBoundingClientRect();
+  if (!cur) return false; // nothing selected: let the arrow scroll the page
+  const curX = cur.left + cur.width / 2;
+  let rowTop = null;
+  let best = -1;
+  let bestDist = Infinity;
+  for (let j = i + dir; j >= 0 && j < visible.length; j += dir) {
+    const r = card(j)?.getBoundingClientRect();
+    if (!r) continue;
+    if (Math.abs(r.top - cur.top) < 2) continue; // still the current row
+    if (rowTop == null) rowTop = r.top;
+    else if (Math.abs(r.top - rowTop) >= 2) break; // past the target row
+    const d = Math.abs(r.left + r.width / 2 - curX);
+    if (d < bestDist) (best = j), (bestDist = d);
+  }
+  if (best >= 0) selectMovie(visible[best], { scroll: true });
 }
 
 function renderDetail(movie) {
@@ -485,7 +533,9 @@ function renderDetail(movie) {
     openEdit(movie, { focus: "find" }),
   );
   action(ICON.watch, "watched today", "log a watch dated today", () => logWatchToday(movie));
+  action(ICON.out, "wikipedia", "look it up on wikipedia (i)", () => store.openUrl(wikipediaUrl(movie)));
   action(ICON.out, "imdb", "search imdb in the browser", () => store.openUrl(imdbUrl(movie)));
+  action(ICON.out, "web", "search the web for it", () => store.openUrl(webUrl(movie)));
   frag.append(actions);
 
   const watches = movie.watches ?? [];
@@ -506,6 +556,7 @@ function renderDetail(movie) {
     frag.append(s);
   };
   if (movie.overview) section("overview", el("div", "d-text", movie.overview));
+  if (movie.cast) section("cast", el("div", "d-text", movie.cast));
   if (movie.notes) section("notes", el("div", "d-text", movie.notes));
   if (watches.some((w) => w.date || w.note) && (watches.length > 1 || watches[0].note)) {
     const ul = el("ul", "d-watches");
@@ -520,6 +571,10 @@ function renderDetail(movie) {
   const facts = el("dl", "d-facts");
   const fact = (k, v) => v && facts.append(el("dt", null, k), el("dd", null, String(v)));
   fact("genres", movie.genres);
+  fact("writer", movie.writer);
+  fact("music", movie.composer);
+  fact("cinematography", movie.cinematographer);
+  fact("studio", movie.studio);
   fact("barcode", movie.barcode);
   fact("added", movie.added_at?.slice(0, 10));
   if (facts.childElementCount) section("details", facts);
@@ -532,7 +587,8 @@ function renderDetail(movie) {
 
 const dlgMovie = $("#dlg-movie");
 const form = $("#movie-form");
-const FIELDS = ["barcode", "title", "year", "format", "director", "runtime", "genres", "poster", "overview", "notes"];
+const CREW = ["cast", "writer", "composer", "cinematographer", "studio"];
+const FIELDS = ["barcode", "title", "year", "format", "director", "runtime", "genres", "poster", "overview", ...CREW, "notes"];
 /** Selectable disc formats — anything else on an old row (or a stray value
  * from an import) falls back to blu-ray in the edit dialog. */
 const FORMATS = ["Blu-ray", "4K", "DVD"];
@@ -649,6 +705,7 @@ function formToMovie() {
     genres: f.genres.value.trim() || null,
     poster: f.poster.value.trim() || null,
     overview: f.overview.value.trim() || null,
+    ...Object.fromEntries(CREW.map((k) => [k, f[k].value.trim() || null])),
     notes: f.notes.value.trim(),
     watches: store.sortWatches(editWatches),
     last_watched: store.lastWatched({ watches: editWatches }),
@@ -986,6 +1043,8 @@ function tmdbNode(c) {
       if (extra.runtime) form.elements.runtime.value = extra.runtime;
       if (extra.genres) form.elements.genres.value = extra.genres;
       if (extra.overview) form.elements.overview.value = extra.overview;
+      // a different title's crew must not linger: picking replaces them all
+      for (const k of CREW) form.elements[k].value = extra[k] ?? "";
     },
   );
 }
@@ -1119,6 +1178,8 @@ function showContextMenu(movie, x, y) {
   item(isUnknown(movie) ? "identify…" : "find a better cover…", () => openEdit(movie, { focus: "find" }));
   sep();
   item("log a watch today", () => logWatchToday(movie));
+  if (!movie.watches?.length) item("mark as seen (no date)", () => toggleSeen(movie));
+  else if (onlyUndated(movie)) item("mark as not seen", () => toggleSeen(movie));
   item("watch history…", () => openEdit(movie, { focus: "watches" }));
   sep();
   item(movie.rounded ? "square the top corners" : "round the top corners", async () => {
@@ -1126,7 +1187,9 @@ function showContextMenu(movie, x, y) {
     await store.updateMovie(movie);
     render();
   });
+  item("open wikipedia ↗", () => store.openUrl(wikipediaUrl(movie)));
   item("open imdb ↗", () => store.openUrl(imdbUrl(movie)));
+  item("search the web ↗", () => store.openUrl(webUrl(movie)));
   sep();
   item(
     "delete…",
@@ -1142,11 +1205,21 @@ function showContextMenu(movie, x, y) {
   placeMenu(ctxMenu, x, y);
 }
 
+function syncThemeList() {
+  const current = Theme.get();
+  for (const b of $("#theme-list").children) {
+    b.setAttribute("aria-checked", String(b.dataset.theme === current));
+  }
+  $("#theme-name").textContent = Theme.THEMES.find(([id]) => id === current)?.[1] ?? current;
+}
+
 function toggleMoreMenu() {
   if (!moreMenu.hidden) return hideMenus();
   hideMenus();
   $("#about-line").textContent = `shelf · ${movies.length} titles`;
-  $("#theme-select").value = Theme.get();
+  syncThemeList();
+  $("#theme-list").hidden = true;
+  $("#theme-toggle").setAttribute("aria-expanded", "false");
   const r = $("#btn-more").getBoundingClientRect();
   moreMenu.hidden = false;
   placeMenu(moreMenu, r.right - moreMenu.offsetWidth, r.bottom + 4);
@@ -1266,6 +1339,7 @@ function renderStats() {
   bars("most-collected directors", directors.slice(0, 10), (d) => {
     clearFilters();
     $("#search").value = query = d;
+    searchUi.sync();
     dlgPanel.close();
     render();
   });
@@ -1407,10 +1481,28 @@ function initMenus() {
     hideMenus();
     void COMMANDS[cmd]?.();
   });
-  const themeSelect = $("#theme-select");
-  themeSelect.innerHTML = Theme.THEMES.map(([id, name]) => `<option value="${id}">${name}</option>`).join("");
-  themeSelect.value = Theme.get();
-  themeSelect.addEventListener("change", () => Theme.set(themeSelect.value));
+  const themeList = $("#theme-list");
+  for (const [id, name] of Theme.THEMES) {
+    const b = el("button", null, name);
+    b.dataset.theme = id;
+    b.setAttribute("role", "menuitemradio");
+    themeList.append(b);
+  }
+  // clicking a theme applies it and leaves the menu open, so you can click
+  // down the list and watch the app change
+  themeList.addEventListener("click", (e) => {
+    const id = e.target.closest("button[data-theme]")?.dataset.theme;
+    if (!id) return;
+    Theme.set(id);
+    syncThemeList();
+  });
+  $("#theme-toggle").addEventListener("click", () => {
+    themeList.hidden = !themeList.hidden;
+    $("#theme-toggle").setAttribute("aria-expanded", String(!themeList.hidden));
+    // the list makes the menu taller — keep it inside the window
+    const r = $("#btn-more").getBoundingClientRect();
+    placeMenu(moreMenu, r.right - moreMenu.offsetWidth, r.bottom + 4);
+  });
 
   window.addEventListener("pointerdown", (e) => {
     if (!ctxMenu.hidden && !ctxMenu.contains(e.target)) ctxMenu.hidden = true;
@@ -1474,6 +1566,12 @@ function initWindowChrome() {
     document.body.classList.toggle("maximized", await appWindow.isMaximized());
   void appWindow.onResized(() => void syncMaximized());
   void syncMaximized();
+
+  // the window frame (app.css) brightens while this is the focused window
+  const syncFocus = () => document.body.classList.toggle("focused", document.hasFocus());
+  window.addEventListener("focus", syncFocus);
+  window.addEventListener("blur", syncFocus);
+  syncFocus();
 }
 
 // ------------------------------------------------------------ toolbar
@@ -1491,7 +1589,22 @@ function setSidebar(open) {
   $("#btn-sidebar").setAttribute("aria-pressed", String(open));
 }
 
+/** Suggestions/clear/recents on the toolbar search (suggest.js). Set up
+ * in initToolbar — before its own keydown handler, which the suggestion
+ * list pre-empts while it's open. */
+let searchUi = { sync() {}, remember() {}, close() {} };
+
 function initToolbar() {
+  searchUi = attachSuggest($("#search"), {
+    getMovies: () => movies,
+    recentKey: "shelf.recentSearches",
+    onChange: () => {
+      query = $("#search").value;
+      render();
+    },
+    onPickMovie: (m) => selectMovie(m, { scroll: true }),
+  });
+
   // a re-render re-lays-out every visible card; at a few hundred titles
   // that's slower than someone types, so let the keystrokes settle first
   let searchTimer = 0;
@@ -1504,6 +1617,7 @@ function initToolbar() {
     if (e.key === "Escape" && e.target.value) {
       e.stopPropagation();
       e.target.value = query = "";
+      searchUi.sync();
       render();
     } else if (e.key === "Enter" && visible.length) {
       // enter jumps to the first hit
@@ -1589,16 +1703,19 @@ function initShortcuts() {
       2: () => setView("list"),
       3: () => setView("csv"),
       ArrowRight: () => stepSelection(1),
-      ArrowDown: () => prefs.view !== "grid" && stepSelection(1),
+      ArrowDown: () => (prefs.view === "grid" ? stepRow(1) : stepSelection(1)),
       ArrowLeft: () => stepSelection(-1),
-      ArrowUp: () => prefs.view !== "grid" && stepSelection(-1),
+      ArrowUp: () => (prefs.view === "grid" ? stepRow(-1) : stepSelection(-1)),
       e: () => selected && openEdit(selected),
       Enter: () => selected && openEdit(selected),
       c: () => selected && openEdit(selected, { focus: "find" }),
+      w: () => selected && toggleSeen(selected),
+      i: () => selected && store.openUrl(wikipediaUrl(selected)),
       Escape: () => {
         if (selectedId != null) closeDetail();
         else if (query) {
           $("#search").value = query = "";
+          searchUi.sync();
           render();
         }
       },
@@ -1799,7 +1916,9 @@ async function finishImport(text) {
 
 // -------------------------------------------------- bulk enrichment
 
-const needsEnrichment = (m) => !m.poster || !m.director || !m.genres;
+// cast and studio stand in for the whole crew set (tmdbDetails fills them
+// together; studio is the newest, so older entries still get a pass)
+const needsEnrichment = (m) => !m.poster || !m.director || !m.genres || !m.cast || !m.studio;
 const needsCover = (m) => store.isTauri && !!m.poster && !m.cover;
 
 // Covers saved before blu-ray.com's `_front` art was used point at the
@@ -1855,7 +1974,7 @@ async function enrichMovie(m) {
     }
   }
 
-  if (!m.director || !m.genres || !m.poster) {
+  if (needsEnrichment(m)) {
     try {
       const hits = await searchTmdb(m.title, m.year ?? undefined);
       const hit = hits.find((h) => !m.year || h.year === m.year) ?? hits[0] ?? null;
@@ -1867,6 +1986,7 @@ async function enrichMovie(m) {
         if (!m.runtime && extra.runtime) (m.runtime = extra.runtime), (changed = true);
         if (!m.genres && extra.genres) (m.genres = extra.genres), (changed = true);
         if (!m.overview && extra.overview) (m.overview = extra.overview), (changed = true);
+        for (const k of CREW) if (!m[k] && extra[k]) (m[k] = extra[k]), (changed = true);
       }
     } catch {
       // no key / rate limit — keep going with what we have
