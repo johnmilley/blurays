@@ -76,6 +76,51 @@ async fn lookup_barcode(
         .map_err(|e| e.to_string())?
 }
 
+/// A picture pasted into a watch note, sent as the raw request body. Saved
+/// beside the cached covers as `note-<FNV-1a of the bytes>.<ext>` (so the
+/// scan server's /covers/ and /thumbs/ routes serve it, and pasting the
+/// same image twice is one file); returns the filename. The extension
+/// comes from sniffing the bytes, never from the clipboard's say-so.
+#[tauri::command]
+async fn save_note_image(
+    covers: tauri::State<'_, Covers>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<String, String> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err("expected raw image bytes".into());
+    };
+    if bytes.len() > 25 * 1024 * 1024 {
+        return Err("that picture is over 25 MB".into());
+    }
+    let bytes = bytes.clone();
+    let dir = covers.0.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let ext = match image::guess_format(&bytes) {
+            Ok(image::ImageFormat::Png) => "png",
+            Ok(image::ImageFormat::Jpeg) => "jpg",
+            Ok(image::ImageFormat::WebP) => "webp",
+            Ok(image::ImageFormat::Gif) => "gif",
+            _ => return Err("not a picture shelf can show (png, jpeg, webp, gif)".to_string()),
+        };
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for b in &bytes {
+            hash ^= *b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        let name = format!("note-{hash:016x}.{ext}");
+        let path = dir.join(&name);
+        if !path.is_file() {
+            std::fs::write(&path, &bytes).map_err(|e| format!("couldn't save the picture: {e}"))?;
+        }
+        if let Err(e) = thumbs::ensure(&dir, &name) {
+            eprintln!("shelf: {e}");
+        }
+        Ok(name)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// Download the movie's poster into the local cover cache (idempotent —
 /// the filename is a hash of the URL, so an already-cached poster is a
 /// file-exists check). Updates the movie's `cover` column and returns the
@@ -231,6 +276,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             list_movies,
+            save_note_image,
             add_movie,
             update_movie,
             delete_movie,

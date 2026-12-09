@@ -355,6 +355,10 @@
 .d-watches { list-style: none; font-size: 0.85rem; }
 .d-watches li { display: flex; gap: 0.6rem; padding: 0.12rem 0; }
 .d-watches .when { color: var(--muted); font-variant-numeric: tabular-nums; flex: none; min-width: 6.2rem; }
+.d-watches li { align-items: flex-start; padding: 0.25rem 0; }
+.d-watches .what { flex: 1; min-width: 0; }
+.d-watches .note { white-space: pre-line; overflow-wrap: anywhere; line-height: 1.45; }
+.d-watches .watch-pics { margin-top: 0.3rem; }
 .d-seen { font-size: 0.85rem; }
 .d-seen.unseen { color: var(--muted); }
 
@@ -412,13 +416,62 @@ button.section-head:hover { background: var(--surface-2); }
 
 /* watch history: one row per viewing, each with an editable note */
 .watch-list { display: flex; flex-direction: column; gap: 4px; margin: 0 0 10px; }
-.watch-row { display: flex; align-items: center; gap: 8px; }
+.watch-row { display: flex; align-items: flex-start; gap: 8px; }
+.watch-row .watch-date { padding-top: 4px; }
+.watch-body { flex: 1; min-width: 0; }
 .watch-date { width: 96px; flex-shrink: 0; font-size: 0.85em; font-variant-numeric: tabular-nums; color: var(--muted); }
-.watch-note { flex: 1; min-width: 0; padding: 3px 7px; font-size: 0.9em; background: transparent; border-color: transparent; }
+.watch-note {
+  display: block;
+  width: 100%;
+  min-height: 1.9em;
+  padding: 3px 7px;
+  font-size: 0.9em;
+  line-height: 1.45;
+  background: transparent;
+  border-color: transparent;
+  resize: none;
+  overflow: hidden;
+}
+.watch-note:focus { background: var(--bg); }
 .watch-note:hover { border-color: var(--border); }
 .watch-del { flex-shrink: 0; color: var(--muted); font-size: 10px; padding: 3px 7px; border-color: transparent; background: transparent; }
 .watch-del:hover:not(:disabled) { color: var(--red); border-color: var(--border); }
 .watch-add { display: flex; align-items: flex-end; gap: 10px; }
+.watch-add .spring { flex: 1; }
+.watch-note-field { display: flex; flex-direction: column; margin-top: 10px; }
+.watch-note-new { width: 100%; min-height: 5.5em; line-height: 1.45; resize: vertical; overflow: hidden; }
+#watch-pending { margin-top: 8px; }
+
+/* pictures pasted into watch notes */
+.watch-pics { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+.watch-pic { position: relative; }
+.watch-pic img {
+  display: block;
+  height: 72px;
+  max-width: 160px;
+  object-fit: cover;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  cursor: zoom-in;
+}
+.watch-pic-del {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  font-size: 10px;
+  line-height: 1;
+  border-radius: 50%;
+  border: 0;
+  background: var(--surface);
+  color: var(--fg);
+  opacity: 0;
+  transition: opacity 0.1s;
+}
+.watch-pic:hover .watch-pic-del, .watch-pic-del:focus-visible { opacity: 1; }
+.watch-pic-del:hover { color: var(--red); }
 
 #lookup-status { margin: -2px 0 10px; font-size: 0.85em; color: var(--muted); }
 #lookup-status.error { color: var(--red); }

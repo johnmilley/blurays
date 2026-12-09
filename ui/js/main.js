@@ -402,10 +402,15 @@ async function saveCell(movie, col, value) {
 
 /** Add a viewing to a movie's history, newest first. A blank date means
  * "seen it, don't know when" and is only ever kept on its own. */
-function addWatch(movie, date, note) {
-  const watches = (movie.watches ?? []).filter((w) => w.date || w.note);
-  if (!date || !watches.some((w) => w.date === date)) {
-    watches.push({ date: date || null, note: note || null });
+function addWatch(movie, date, note, images = []) {
+  const watches = (movie.watches ?? []).filter((w) => w.date || w.note || w.images?.length);
+  const same = date && watches.find((w) => w.date === date);
+  if (same) {
+    // logging the same day twice adds to that day's entry, not a duplicate
+    if (note) same.note = same.note ? `${same.note}\n${note}` : note;
+    if (images.length) same.images = [...(same.images ?? []), ...images];
+  } else {
+    watches.push({ date: date || null, note: note || null, images });
   }
   movie.watches = store.sortWatches(watches);
   movie.last_watched = store.lastWatched(movie);
@@ -420,7 +425,10 @@ async function logWatchToday(movie) {
 
 /** A watch with no date and no note — "seen it, don't know when". */
 const onlyUndated = (movie) =>
-  movie.watches?.length === 1 && !movie.watches[0].date && !movie.watches[0].note;
+  movie.watches?.length === 1 &&
+  !movie.watches[0].date &&
+  !movie.watches[0].note &&
+  !movie.watches[0].images?.length;
 
 /** The quick way through a shelf of things you've seen at some point:
  * `w` (or the context menu) marks an unseen movie seen without inventing a
@@ -558,11 +566,15 @@ function renderDetail(movie) {
   if (movie.overview) section("overview", el("div", "d-text", movie.overview));
   if (movie.cast) section("cast", el("div", "d-text", movie.cast));
   if (movie.notes) section("notes", el("div", "d-text", movie.notes));
-  if (watches.some((w) => w.date || w.note) && (watches.length > 1 || watches[0].note)) {
+  const hasExtras = (w) => w.note || w.images?.length;
+  if (watches.some((w) => w.date || hasExtras(w)) && (watches.length > 1 || hasExtras(watches[0]))) {
     const ul = el("ul", "d-watches");
     for (const w of watches) {
       const li = el("li");
-      li.append(el("span", "when", w.date ?? "date unknown"), el("span", null, w.note ?? ""));
+      const what = el("div", "what");
+      if (w.note) what.append(el("div", "note", w.note));
+      if (w.images?.length) what.append(pictureStrip(w.images));
+      li.append(el("span", "when", w.date ?? "date unknown"), what);
       ul.append(li);
     }
     section("watch history", ul);
@@ -593,6 +605,70 @@ const FIELDS = ["barcode", "title", "year", "format", "director", "runtime", "ge
  * from an import) falls back to blu-ray in the edit dialog. */
 const FORMATS = ["Blu-ray", "4K", "DVD"];
 
+/** Let a textarea grow with what's typed into it instead of scrolling a
+ * two-line slot — notes get long. */
+function autoGrow(ta) {
+  ta.style.height = "auto";
+  ta.style.height = `${ta.scrollHeight + 2}px`;
+}
+
+/** Pasting or dropping pictures into `target` saves them (see
+ * save_note_image) and hands the filenames to `onAdd`. Text pastes are
+ * left alone. */
+function acceptPictures(target, onAdd) {
+  const take = async (files, e) => {
+    const pics = files.filter((f) => f && f.type.startsWith("image/"));
+    if (!pics.length) return;
+    e.preventDefault();
+    try {
+      const names = [];
+      for (const f of pics) names.push(await store.saveNoteImage(f));
+      onAdd(names);
+      toast(`attached ${names.length} picture${names.length === 1 ? "" : "s"} — saved with the movie`);
+    } catch (err) {
+      toast(`couldn't attach that: ${err}`, true);
+    }
+  };
+  target.addEventListener("paste", (e) => {
+    const files = [...(e.clipboardData?.items ?? [])]
+      .filter((i) => i.kind === "file")
+      .map((i) => i.getAsFile());
+    void take(files, e);
+  });
+  target.addEventListener("dragover", (e) => {
+    if ([...(e.dataTransfer?.items ?? [])].some((i) => i.kind === "file")) e.preventDefault();
+  });
+  target.addEventListener("drop", (e) => void take([...(e.dataTransfer?.files ?? [])], e));
+}
+
+/** A row of picture thumbnails: click opens the full picture in the
+ * browser; ✕ (when `onRemove` is given) takes it off the watch. */
+function pictureStrip(names, onRemove) {
+  const strip = el("div", "watch-pics");
+  for (const name of names) {
+    const pic = el("div", "watch-pic");
+    const img = document.createElement("img");
+    img.alt = "";
+    img.loading = "lazy";
+    img.src = store.noteImageUrl(name, "thumb");
+    img.addEventListener("error", () => {
+      if (!img.src.endsWith(store.noteImageUrl(name))) img.src = store.noteImageUrl(name);
+    }, { once: true });
+    img.title = "open the full picture";
+    img.addEventListener("click", () => store.openUrl(store.noteImageUrl(name)));
+    pic.append(img);
+    if (onRemove) {
+      const x = el("button", "watch-pic-del", "✕");
+      x.type = "button";
+      x.title = "remove this picture";
+      x.addEventListener("click", () => onRemove(name));
+      pic.append(x);
+    }
+    strip.append(pic);
+  }
+  return strip;
+}
+
 /** Render the editable watch history: one row per viewing, each with its
  * own note (editable in place — half of them get written down after the
  * fact) and a remove button. */
@@ -603,13 +679,31 @@ function renderWatchList() {
     const row = el("div", "watch-row");
     row.append(el("span", "watch-date", watch.date ?? "date unknown"));
 
-    const note = document.createElement("input");
+    const body = el("div", "watch-body");
+    const note = document.createElement("textarea");
     note.className = "watch-note";
+    note.rows = 1;
     note.value = watch.note ?? "";
-    note.autocomplete = "off";
+    note.placeholder = "add a note…";
     note.setAttribute("aria-label", "note for this watch");
-    note.addEventListener("input", () => (watch.note = note.value.trim() || null));
-    row.append(note);
+    note.addEventListener("input", () => {
+      watch.note = note.value.trim() || null;
+      autoGrow(note);
+    });
+    acceptPictures(note, (names) => {
+      watch.images = [...(watch.images ?? []), ...names];
+      renderWatchList();
+    });
+    body.append(note);
+    if (watch.images?.length) {
+      body.append(
+        pictureStrip(watch.images, (name) => {
+          watch.images = watch.images.filter((n) => n !== name);
+          renderWatchList();
+        }),
+      );
+    }
+    row.append(body);
 
     const del = el("button", "watch-del", "✕");
     del.type = "button";
@@ -623,6 +717,12 @@ function renderWatchList() {
   }
   wrap.replaceChildren(frag);
   wrap.hidden = !editWatches.length;
+  // size the notes once they're laid out — scrollHeight reads 0 while the
+  // list (or the whole drawer, when this runs just before it opens) is
+  // still hidden, so wait a frame
+  requestAnimationFrame(() => {
+    for (const ta of wrap.querySelectorAll("textarea")) autoGrow(ta);
+  });
 
   const n = editWatches.length;
   $("#watch-summary").textContent = n
@@ -646,6 +746,9 @@ function resetDialog() {
   // deliberate way to say "seen it, don't know when"
   $("#watch-date").value = todayIso();
   $("#watch-note").value = "";
+  $("#watch-note").style.height = "";
+  pendingPics = [];
+  renderPending();
 }
 
 function openAdd(prefill = {}) {
@@ -714,13 +817,43 @@ function formToMovie() {
 
 // Enter in either watch field logs the watch — it must not fall through to
 // the form's submit and save the whole movie out from under you
-for (const id of ["#watch-date", "#watch-note"]) {
-  $(id).addEventListener("keydown", (e) => {
-    if (e.key !== "Enter") return;
-    e.preventDefault();
-    $("#btn-add-watch").click();
-  });
+$("#watch-date").addEventListener("keydown", (e) => {
+  if (e.key !== "Enter") return;
+  e.preventDefault();
+  $("#btn-add-watch").click();
+});
+
+// the new-watch note: a real text box (Enter is a new line), pictures
+// pasted/dropped/picked wait in `pendingPics` until "log it"
+let pendingPics = [];
+function renderPending() {
+  const wrap = $("#watch-pending");
+  wrap.replaceChildren(
+    ...(pendingPics.length
+      ? pictureStrip(pendingPics, (name) => {
+          pendingPics = pendingPics.filter((n) => n !== name);
+          renderPending();
+        }).childNodes
+      : []),
+  );
+  wrap.hidden = !pendingPics.length;
 }
+$("#watch-note").addEventListener("input", (e) => autoGrow(e.target));
+acceptPictures($("#watch-note"), (names) => {
+  pendingPics.push(...names);
+  renderPending();
+});
+$("#btn-watch-pic").addEventListener("click", () => $("#watch-pic-input").click());
+$("#watch-pic-input").addEventListener("change", async (e) => {
+  const files = [...e.target.files];
+  e.target.value = "";
+  try {
+    for (const f of files) pendingPics.push(await store.saveNoteImage(f));
+    renderPending();
+  } catch (err) {
+    toast(`couldn't attach that: ${err}`, true);
+  }
+});
 
 $("#btn-add-watch").addEventListener("click", () => {
   const field = $("#watch-date");
@@ -734,10 +867,13 @@ $("#btn-add-watch").addEventListener("click", () => {
   const note = $("#watch-note").value.trim();
   // a blank date is a real answer: "seen it, no idea when"
   const holder = { watches: editWatches };
-  addWatch(holder, date, note);
+  addWatch(holder, date, note, pendingPics);
   editWatches = holder.watches;
   field.value = todayIso();
   $("#watch-note").value = "";
+  autoGrow($("#watch-note"));
+  pendingPics = [];
+  renderPending();
   renderWatchList();
 });
 
@@ -762,6 +898,13 @@ form.elements.poster.addEventListener("input", syncPosterPreview);
 
 form.addEventListener("submit", async (e) => {
   e.preventDefault();
+  // a note written (or a picture attached) but never "logged" is a watch
+  // you meant to record — saving shouldn't quietly throw it away
+  if ($("#watch-note").value.trim() || pendingPics.length) {
+    const before = editWatches.length;
+    $("#btn-add-watch").click();
+    if (editWatches.length === before && $("#watch-note").value.trim()) return; // date didn't parse
+  }
   const movie = formToMovie();
   if (!movie.title) return;
   let saved = movie;

@@ -469,7 +469,15 @@ const EXPORT_COLUMNS = [
     label: "watch history",
     get: (m) =>
       (m.watches ?? [])
-        .map((w) => [w.date ?? "date unknown", w.note].filter(Boolean).join(" — "))
+        .map((w) =>
+          [
+            w.date ?? "date unknown",
+            w.note,
+            w.images?.length && `[${w.images.length} picture${w.images.length === 1 ? "" : "s"}]`,
+          ]
+            .filter(Boolean)
+            .join(" — "),
+        )
         .join("; "),
   },
   { label: "notes", get: (m) => m.notes ?? "" },

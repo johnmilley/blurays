@@ -11,6 +11,11 @@ pub struct Watch {
     pub date: Option<String>,
     #[serde(default)]
     pub note: Option<String>,
+    /// Pictures pasted into the note: filenames in the app-data covers
+    /// dir (`note-<hash>.<ext>`, see `save_note_image`). Desktop-only —
+    /// publish doesn't ship them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
 }
 
 /// Watch history used to be a plain array of date strings; snapshots,
@@ -25,6 +30,8 @@ enum WatchRepr {
         date: Option<String>,
         #[serde(default)]
         note: Option<String>,
+        #[serde(default)]
+        images: Vec<String>,
     },
 }
 
@@ -34,10 +41,12 @@ impl From<WatchRepr> for Watch {
             WatchRepr::Bare(date) => Watch {
                 date: Some(date).filter(|d| !d.is_empty()),
                 note: None,
+                images: Vec::new(),
             },
-            WatchRepr::Full { date, note } => Watch {
+            WatchRepr::Full { date, note, images } => Watch {
                 date: date.filter(|d| !d.is_empty()),
                 note: note.filter(|n| !n.is_empty()),
+                images,
             },
         }
     }

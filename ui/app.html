@@ -353,12 +353,19 @@
                     </button>
                   </span>
                 </label>
-                <label class="field grow">
-                  <span>note <span class="muted">(optional)</span></span>
-                  <input id="watch-note" autocomplete="off" />
-                </label>
+                <span class="spring"></span>
+                <button type="button" id="btn-watch-pic" class="text-btn outlined" title="attach a picture (or paste / drop one into the note)">
+                  <svg viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="2" /><circle cx="9" cy="10" r="1.5" /><path d="M20 16l-5-5-8 8" /></svg>
+                  <span>picture…</span>
+                </button>
                 <button type="button" id="btn-add-watch">log it</button>
               </div>
+              <label class="field watch-note-field">
+                <span>note <span class="muted">(optional — paste or drop pictures in)</span></span>
+                <textarea id="watch-note" class="watch-note-new" rows="3" placeholder="what you thought, who you watched it with…"></textarea>
+              </label>
+              <div id="watch-pending" class="watch-pics" hidden></div>
+              <input id="watch-pic-input" type="file" accept="image/*" multiple hidden />
               <p class="muted small hint">leave the date blank if you know you've seen it but not when.</p>
             </div>
           </section>

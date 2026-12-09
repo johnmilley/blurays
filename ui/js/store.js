@@ -7,7 +7,7 @@
 //     genres, overview, cast, writer, composer, cinematographer, studio, notes, last_watched, watches, rounded,
 //     cover, added_at }
 // `watches` is the whole story on watching: an array of
-// { date: "YYYY-MM-DD" | null, note: string | null }. A movie is watched
+// { date: "YYYY-MM-DD" | null, note: string | null, images?: [filename] }. A movie is watched
 // when that array isn't empty — there is no separate flag. `last_watched`
 // is the newest date in it, kept for older snapshots/backups.
 // `rounded` clips the art's corners to the blu-ray case shape.
@@ -30,12 +30,16 @@ export function normalizeWatches(movie) {
   const raw = Array.isArray(movie.watches) ? movie.watches : [];
   let out = raw.map((w) =>
     typeof w === "string"
-      ? { date: w || null, note: null }
-      : { date: w?.date || null, note: w?.note || null },
+      ? { date: w || null, note: null, images: [] }
+      : {
+          date: w?.date || null,
+          note: w?.note || null,
+          images: Array.isArray(w?.images) ? w.images.filter((s) => typeof s === "string") : [],
+        },
   );
   // a bare dateless entry only says "seen it, don't know when" — once a
   // real date turns up alongside it, it's saying nothing
-  if (out.some((w) => w.date)) out = out.filter((w) => w.date || w.note);
+  if (out.some((w) => w.date)) out = out.filter((w) => w.date || w.note || w.images.length);
   if (!out.length && (movie.watched || movie.last_watched)) {
     out = [{ date: movie.last_watched || null, note: null }];
   }
@@ -123,6 +127,17 @@ export function coverSources(movie, size = "thumb") {
   if (movie.poster) out.push(movie.poster);
   return out;
 }
+
+/** Desktop only: save a picture pasted into a watch note (a Blob/File) and
+ * return its filename. Sent as the raw request body — a JSON array of
+ * bytes would be several times the size of the picture. */
+export async function saveNoteImage(blob) {
+  return invoke("save_note_image", new Uint8Array(await blob.arrayBuffer()));
+}
+
+/** URLs for a watch-note picture: the small copy and the original. */
+export const noteImageUrl = (name, size = "full") =>
+  `${SERVER}/${size === "thumb" ? "thumbs" : "covers"}/${name}`;
 
 /** Desktop only: download the movie's poster into the local cover cache.
  * Idempotent; returns the cached filename (or null if no poster). */

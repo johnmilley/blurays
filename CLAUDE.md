@@ -154,7 +154,8 @@ Blu-ray at the call sites.
 
 **Watching is the watch history and nothing else.** There is no `watched`
 boolean anywhere: a movie is watched iff `watches` is non-empty. `watches`
-is an array of `{ date: "YYYY-MM-DD" | null, note: string | null }`, stored
+is an array of `{ date: "YYYY-MM-DD" | null, note: string | null, images?:
+[filename] }`, stored
 in SQLite as a JSON TEXT column, sorted newest-first, and `last_watched` is
 recomputed from it on every write (in `db::add`/`db::update`, not by the
 frontend) so the column can't drift. A `null` date means "seen it, don't
@@ -166,7 +167,15 @@ bare-string histories still deserialize on both sides (`WatchRepr` in
 db.rs, `normalizeWatches` in store.js) — snapshots and backup files carry
 them. Watches are logged from the context menu ("log a watch today"), from
 movie night, or in the edit dialog's watch section, which lists every
-viewing with an editable note and a ✕. `rounded` clips the art to the blu-ray-case
+viewing with an editable note and a ✕. Notes are auto-growing textareas
+(Enter is a newline; Enter in the date field logs), and pictures can be
+pasted or dropped into any note or picked with "picture…": `save_note_image`
+(lib.rs) takes the raw bytes as the invoke body, sniffs the format, and
+writes `note-<FNV-1a of the bytes>.<ext>` into the covers dir, so the
+scan server's /covers/ and /thumbs/ serve them with no new route. Watch
+pictures are desktop-only — publish doesn't mirror them, and removing a
+picture or a watch leaves the file behind (small, harmless). Saving the
+drawer with a written-but-unlogged note logs it rather than dropping it. `rounded` clips the art to the blu-ray-case
 silhouette — rounded top corners, much slighter at the bottom (kills the
 stray white corners baked into some scanned box art) — toggled per movie
 from the context menu, applied in every view including movie night.
